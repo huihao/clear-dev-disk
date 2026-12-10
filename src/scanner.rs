@@ -1,0 +1,412 @@
+//! 并行扫描引擎。
+//!
+//! 做法是按层（广度优先）并行遍历目录树：
+//!
+//! * 每一层的目录用 rayon 并行 `read_dir`，因此耗时取决于线程数而不是目录深度；
+//! * 命中规则的目录直接记为一个候选，并统计它的大小，**不再深入**（`node_modules` 里不会再冒出第二个候选）；
+//! * 用「设备号 + inode」给目录去重，macOS 的 firmlink、绑定挂载、符号链接指向的重复目录都只算一次，
+//!   同时也杜绝了环；
+//! * 永远不跟随符号链接，不进入 [`rules`] 里列出的排除路径。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+
+use crate::fsutil::{self, FileId};
+use crate::rules::{self, DirKind, Rule, RuleSet};
+
+/// 扫描过程中的实时计数，界面线程定时读取。
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    pub dirs: AtomicU64,
+    pub entries: AtomicU64,
+    pub items: AtomicU64,
+    pub bytes: AtomicU64,
+    pub errors: AtomicU64,
+}
+
+/// 一个可清理的候选：目录或文件。
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub rule: Rule,
+    /// 占用空间（字节）。
+    pub size: u64,
+    /// 包含的文件数（候选本身是文件时为 1）。
+    pub files: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct ScanResult {
+    /// 按占用空间从大到小排序。
+    pub candidates: Vec<Candidate>,
+    /// 用户选定的扫描范围。
+    pub scope_roots: Vec<PathBuf>,
+    /// 实际扫描的全部根目录：扫描范围 + 已知缓存目录 + 缓存根 + 临时目录。
+    pub roots: Vec<PathBuf>,
+    pub scanned_dirs: u64,
+    pub scanned_entries: u64,
+    pub errors: u64,
+    pub elapsed: Duration,
+    /// 被用户中断。此时结果不完整，大小可能偏小。
+    pub cancelled: bool,
+}
+
+impl ScanResult {
+    pub fn total_size(&self) -> u64 {
+        self.candidates.iter().map(|c| c.size).sum()
+    }
+
+    pub fn safe_size(&self) -> u64 {
+        self.candidates
+            .iter()
+            .filter(|c| c.rule.risk == rules::Risk::Safe)
+            .map(|c| c.size)
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    /// 用户选定的扫描根目录。
+    pub roots: Vec<PathBuf>,
+    /// 是否同时扫描已知的全局缓存目录、通用缓存根与系统临时目录。
+    pub include_known: bool,
+}
+
+impl ScanOptions {
+    pub fn new(roots: Vec<PathBuf>) -> Self {
+        ScanOptions {
+            roots,
+            include_known: true,
+        }
+    }
+
+    /// 只扫描给定目录，不带任何全局缓存（测试用）。
+    pub fn isolated(roots: Vec<PathBuf>) -> Self {
+        ScanOptions {
+            roots,
+            include_known: false,
+        }
+    }
+}
+
+struct Ctx<'a> {
+    rules: &'a RuleSet,
+    seen: Mutex<HashSet<FileId>>,
+    /// 已经作为根目录处理过的路径（见 [`Ctx::is_root`]）。
+    roots: Mutex<Vec<PathBuf>>,
+    progress: &'a ScanProgress,
+    cancel: &'a AtomicBool,
+    max_excluded_depth: usize,
+    /// 根目录的最大深度，只有比它浅的目录才需要做 [`Ctx::is_root`] 检查。
+    max_root_depth: AtomicUsize,
+}
+
+impl Ctx<'_> {
+    /// 标记一个文件已被处理；返回 false 表示之前已经处理过。
+    fn mark_seen(&self, id: FileId) -> bool {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id)
+    }
+
+    fn error(&self) {
+        self.progress.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 这个目录是否已经作为根目录处理过。
+    ///
+    /// 在取不到文件标识的平台上（Windows），同一个目录可能既被当作根目录扫描，
+    /// 又在遍历另一个更大的根目录时被遇到；这里按路径把它拦掉，避免重复统计。
+    fn is_root(&self, path: &Path) -> bool {
+        let roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+        roots.iter().any(|root| rules::same_path(root, path))
+    }
+}
+
+#[derive(Default)]
+struct DirOutput {
+    next: Vec<(PathBuf, DirKind, usize)>,
+    cands: Vec<Candidate>,
+}
+
+fn dir_candidate(ctx: &Ctx, path: PathBuf, rule: Rule) -> Candidate {
+    let (size, files) = dir_size(&path, ctx.cancel);
+    ctx.progress.items.fetch_add(1, Ordering::Relaxed);
+    ctx.progress.bytes.fetch_add(size, Ordering::Relaxed);
+    Candidate {
+        path,
+        rule,
+        size,
+        files,
+    }
+}
+
+/// 列出 `dir` 的内容：命中的记为候选，其余目录进入下一层。
+fn process_dir(ctx: &Ctx, dir: &Path, kind: DirKind, depth: usize) -> DirOutput {
+    let mut out = DirOutput::default();
+    let Ok(rd) = fs::read_dir(dir) else {
+        ctx.error();
+        return out;
+    };
+    let mut entries = 0u64;
+    for entry in rd {
+        let Ok(entry) = entry else {
+            ctx.error();
+            continue;
+        };
+        entries += 1;
+        let Ok(ft) = entry.file_type() else {
+            ctx.error();
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+
+        if ft.is_dir() {
+            if rules::is_excluded_name(&name) {
+                continue;
+            }
+            if depth < ctx.max_excluded_depth && ctx.rules.is_excluded_path(&path) {
+                continue;
+            }
+            if depth < ctx.max_root_depth.load(Ordering::Relaxed) && ctx.is_root(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                ctx.error();
+                continue;
+            };
+            if let Some(id) = fsutil::file_id(&meta) {
+                if !ctx.mark_seen(id) {
+                    continue;
+                }
+            }
+            // 临时目录里太新的内容直接跳过：可能正在被程序使用
+            if kind == DirKind::TempRoot && !rules::is_old_enough(&meta) {
+                continue;
+            }
+            let child_kind = ctx.rules.kind_of(&path, &meta);
+            match ctx.rules.classify_dir(kind, dir, &name, &path, &meta) {
+                Some(rule) => out.cands.push(dir_candidate(ctx, path, rule)),
+                None => out.next.push((path, child_kind, depth + 1)),
+            }
+        } else if ft.is_file() {
+            // 普通目录里先按文件名判断，避免对每个文件都做 lstat
+            let rule = if kind == DirKind::TempRoot {
+                entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| ctx.rules.classify_file(kind, &name, &meta))
+            } else {
+                rules::match_file(&name)
+            };
+            let Some(rule) = rule else { continue };
+            let Ok(meta) = entry.metadata() else {
+                ctx.error();
+                continue;
+            };
+            if let Some(id) = fsutil::file_id(&meta) {
+                if !ctx.mark_seen(id) {
+                    continue;
+                }
+            }
+            let size = fsutil::allocated_size(&meta);
+            ctx.progress.items.fetch_add(1, Ordering::Relaxed);
+            ctx.progress.bytes.fetch_add(size, Ordering::Relaxed);
+            out.cands.push(Candidate {
+                path,
+                rule,
+                size,
+                files: 1,
+            });
+        }
+    }
+    ctx.progress.entries.fetch_add(entries, Ordering::Relaxed);
+    out
+}
+
+/// 统计一个目录树占用的空间与文件数。不跟随符号链接，按文件标识去重。
+pub fn dir_size(root: &Path, cancel: &AtomicBool) -> (u64, u64) {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut seen: HashSet<FileId> = HashSet::new();
+    let mut size = 0u64;
+    let mut files = 0u64;
+    while !dirs.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let results: Vec<LevelSize> = dirs.par_iter().map(|dir| size_level(dir)).collect();
+        dirs = Vec::new();
+        for level in results {
+            size = size.saturating_add(level.size);
+            files = files.saturating_add(level.files);
+            for (path, id) in level.dirs {
+                if let Some(id) = id {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                }
+                dirs.push(path);
+            }
+        }
+    }
+    (size, files)
+}
+
+#[derive(Default)]
+struct LevelSize {
+    size: u64,
+    files: u64,
+    dirs: Vec<(PathBuf, Option<FileId>)>,
+}
+
+fn size_level(dir: &Path) -> LevelSize {
+    let mut out = LevelSize::default();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let Ok(meta) = entry.metadata() else { continue };
+            out.size = out.size.saturating_add(fsutil::allocated_size(&meta));
+            out.dirs.push((entry.path(), fsutil::file_id(&meta)));
+        } else if ft.is_file() {
+            let Ok(meta) = entry.metadata() else { continue };
+            out.size = out.size.saturating_add(fsutil::allocated_size(&meta));
+            out.files += 1;
+        }
+    }
+    out
+}
+
+/// 扫描并返回全部候选。
+pub fn scan(opts: &ScanOptions, progress: &ScanProgress, cancel: &AtomicBool) -> ScanResult {
+    scan_with_rules(opts, &RuleSet::detect(), progress, cancel)
+}
+
+pub fn scan_with_rules(
+    opts: &ScanOptions,
+    rules: &RuleSet,
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+) -> ScanResult {
+    let start = Instant::now();
+    let ctx = Ctx {
+        rules,
+        seen: Mutex::new(HashSet::new()),
+        roots: Mutex::new(Vec::new()),
+        progress,
+        cancel,
+        max_excluded_depth: rules
+            .excluded
+            .iter()
+            .map(|p| p.components().count())
+            .max()
+            .unwrap_or(0),
+        max_root_depth: AtomicUsize::new(0),
+    };
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut level: Vec<(PathBuf, DirKind, usize)> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    // 根目录：符号链接不进入；已被处理过的不重复
+    let mut add_root = |path: &Path,
+                        candidates: &mut Vec<Candidate>,
+                        level: &mut Vec<(PathBuf, DirKind, usize)>| {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        if let Some(id) = fsutil::file_id(&meta) {
+            if !ctx.mark_seen(id) {
+                return;
+            }
+        }
+        roots.push(path.to_path_buf());
+        ctx.roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+        ctx.max_root_depth
+            .fetch_max(path.components().count(), Ordering::Relaxed);
+        let kind = rules.kind_of(path, &meta);
+        match rules.classify_root(path, &meta) {
+            Some(rule) => candidates.push(dir_candidate(&ctx, path.to_path_buf(), rule)),
+            None => level.push((path.to_path_buf(), kind, path.components().count())),
+        }
+    };
+
+    // 落在已知缓存路径内部的扫描根直接跳过：它已经被外层的候选覆盖
+    let scope_roots = opts.roots.iter().filter(|root| {
+        !opts.include_known
+            || !rules
+                .known()
+                .iter()
+                .any(|(known, _)| *root != known && root.starts_with(known))
+    });
+    for root in scope_roots {
+        add_root(root, &mut candidates, &mut level);
+    }
+    if opts.include_known {
+        for (path, _) in rules.known() {
+            add_root(path, &mut candidates, &mut level);
+        }
+        for path in rules.cache_roots.iter().chain(rules.temp_roots.iter()) {
+            add_root(path, &mut candidates, &mut level);
+        }
+    }
+
+    let mut cancelled = false;
+    while !level.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let outputs: Vec<DirOutput> = level
+            .par_iter()
+            .map(|(dir, kind, depth)| process_dir(&ctx, dir, *kind, *depth))
+            .collect();
+        let mut next = Vec::new();
+        for output in outputs {
+            candidates.extend(output.cands);
+            next.extend(output.next);
+        }
+        progress
+            .dirs
+            .fetch_add(level.len() as u64, Ordering::Relaxed);
+        level = next;
+    }
+
+    candidates.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+
+    ScanResult {
+        candidates,
+        scope_roots: opts.roots.clone(),
+        roots,
+        scanned_dirs: progress.dirs.load(Ordering::Relaxed),
+        scanned_entries: progress.entries.load(Ordering::Relaxed),
+        errors: progress.errors.load(Ordering::Relaxed),
+        elapsed: start.elapsed(),
+        cancelled,
+    }
+}

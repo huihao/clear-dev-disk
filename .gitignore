@@ -1,0 +1,10 @@
+# 编译产物
+/target
+**/*.rs.bk
+*.pdb
+
+# 本地代理 / 工具状态
+/.pi
+
+# macOS
+.DS_Store

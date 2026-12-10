@@ -1,0 +1,181 @@
+//! 安全删除。
+//!
+//! 删除是不可逆的，所以每个路径在真正动手之前都要过一遍校验：
+//!
+//! 1. 必须来自本次扫描结果（白名单）；
+//! 2. 必须是真实的文件 / 目录：符号链接、挂载点、特殊文件一律拒绝；
+//! 3. 不能是主目录、已知缓存根或它们的上级目录，不能位于 Git 仓库内部；
+//! 4. 重新走一遍规则表，确认它确实是可清理的内容（防止界面状态出错导致误删）。
+//!
+//! 删除用 `std::fs::remove_dir_all`，它不会跟随符号链接。遇到只读内容
+//! （Go 模块缓存等）会先放开权限再重试一次。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::fsutil;
+use crate::rules::RuleSet;
+
+#[derive(Debug, Default)]
+pub struct DeleteProgress {
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+    pub freed: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteItem {
+    pub path: PathBuf,
+    /// 扫描时统计的大小，仅用于展示「已释放」。
+    pub size: u64,
+}
+
+#[derive(Debug)]
+pub struct DeleteOutcome {
+    pub path: PathBuf,
+    pub size: u64,
+    pub result: Result<(), String>,
+}
+
+#[derive(Debug, Default)]
+pub struct DeleteReport {
+    pub outcomes: Vec<DeleteOutcome>,
+    pub cancelled: bool,
+}
+
+impl DeleteReport {
+    pub fn deleted(&self) -> usize {
+        self.outcomes.iter().filter(|o| o.result.is_ok()).count()
+    }
+
+    pub fn freed(&self) -> u64 {
+        self.outcomes
+            .iter()
+            .filter(|o| o.result.is_ok())
+            .map(|o| o.size)
+            .sum()
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = &DeleteOutcome> {
+        self.outcomes.iter().filter(|o| o.result.is_err())
+    }
+}
+
+/// 校验一个路径是否可以删除。`allowed` 是本次扫描得到的全部候选路径。
+pub fn validate(path: &Path, allowed: &HashSet<PathBuf>, rules: &RuleSet) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("不是绝对路径".into());
+    }
+    if !allowed.contains(path) {
+        return Err("不在本次扫描结果中".into());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("无法访问：{e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("是符号链接，拒绝删除".into());
+    }
+    if !meta.is_dir() && !meta.is_file() {
+        return Err("不是普通文件或目录".into());
+    }
+    if path.parent().is_none() {
+        return Err("不能删除根目录".into());
+    }
+    if fsutil::is_mount_point(path, &meta) {
+        return Err("是挂载点，拒绝删除".into());
+    }
+    if path
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return Err("位于 Git 仓库内部，拒绝删除".into());
+    }
+    if let Some(home) = fsutil::home_dir() {
+        if path == home || home.starts_with(path) {
+            return Err("是主目录或其上级目录，拒绝删除".into());
+        }
+    }
+    let protected = rules
+        .known()
+        .iter()
+        .map(|(path, _)| path)
+        .chain(rules.cache_roots.iter())
+        .chain(rules.temp_roots.iter());
+    if protected
+        .into_iter()
+        .any(|root| root != path && root.starts_with(path))
+    {
+        return Err("包含已知的缓存目录，拒绝删除".into());
+    }
+    if rules.reclassify(path).is_none() {
+        return Err("未通过规则复核（内容可能已变化）".into());
+    }
+    Ok(())
+}
+
+fn remove(path: &Path, is_dir: bool) -> Result<(), String> {
+    let attempt = || {
+        if is_dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    };
+    let first = attempt();
+    if first.is_ok() {
+        return Ok(());
+    }
+    // 只读内容（例如 Go 模块缓存）先放开权限再试一次
+    fsutil::make_writable_recursive(path);
+    attempt().map_err(|second| match first {
+        Err(first) => format!("{second}（首次尝试：{first}）"),
+        Ok(()) => second.to_string(),
+    })?;
+    if fs::symlink_metadata(path).is_ok() {
+        return Err("删除后路径仍然存在（可能被其他程序占用）".into());
+    }
+    Ok(())
+}
+
+/// 删除一组候选。`allowed` 应当包含扫描得到的全部候选路径。
+///
+/// 被另一个待删目录包含的路径会被跳过（外层目录已经覆盖它）。
+pub fn delete_items(
+    items: &[DeleteItem],
+    allowed: &HashSet<PathBuf>,
+    rules: &RuleSet,
+    progress: &DeleteProgress,
+    cancel: &AtomicBool,
+) -> DeleteReport {
+    let selected: HashSet<&Path> = items.iter().map(|i| i.path.as_path()).collect();
+    let mut report = DeleteReport::default();
+    progress.total.store(items.len() as u64, Ordering::Relaxed);
+
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            break;
+        }
+        let nested = item
+            .path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| selected.contains(ancestor));
+        if nested {
+            continue;
+        }
+        let result = validate(&item.path, allowed, rules)
+            .and_then(|()| fs::symlink_metadata(&item.path).map_err(|e| e.to_string()))
+            .and_then(|meta| remove(&item.path, meta.is_dir()));
+        if result.is_ok() {
+            progress.freed.fetch_add(item.size, Ordering::Relaxed);
+        }
+        progress.done.fetch_add(1, Ordering::Relaxed);
+        report.outcomes.push(DeleteOutcome {
+            path: item.path.clone(),
+            size: item.size,
+            result,
+        });
+    }
+    report
+}
