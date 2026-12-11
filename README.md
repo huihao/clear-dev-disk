@@ -17,6 +17,21 @@ See the [file deletion disclaimer (Chinese)](DISCLAIMER.md) for details.
 
 ## Quick start
 
+### Download a build
+
+Grab the archive for your platform from [Releases](https://github.com/huihao/clear-dev-disk/releases) and run the binary directly — no Rust toolchain needed:
+
+| Platform | File |
+| --- | --- |
+| Windows x64 | `clear-dev-disk-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| macOS Apple Silicon | `clear-dev-disk-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `clear-dev-disk-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+| Linux x64 | `clear-dev-disk-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
+
+On macOS, if Gatekeeper blocks the first launch, right-click → Open in Finder, or run `xattr -dr com.apple.quarantine clear-dev-disk`.
+
+### Build from source
+
 Requires Rust 1.95 or later (the minimum required by egui 0.38).
 
 ```bash
@@ -126,7 +141,7 @@ Automation hooks are enabled only through environment variables and support unat
 - `CLEAR_DEV_DISK_AUTOMATION_ROOT`: restricts automation scanning to this directory; required for `scan-delete`.
 - `CLEAR_DEV_DISK_SCREENSHOT_DIR`: saves window screenshots as BMP files when the GUI state changes.
 
-GitHub Actions runs tests on Linux, macOS, and Windows and builds release archives for all three platforms.
+GitHub Actions runs tests on Linux, macOS, and Windows. Pushing a `v*` tag builds the release archives for all four targets and publishes them to [Releases](https://github.com/huihao/clear-dev-disk/releases).
 
 ## License
 

@@ -17,6 +17,21 @@
 
 ## 快速开始
 
+### 直接下载
+
+到 [Releases](https://github.com/huihao/clear-dev-disk/releases) 下载对应平台的压缩包，解压后直接运行，无需安装 Rust：
+
+| 平台 | 文件 |
+| --- | --- |
+| Windows x64 | `clear-dev-disk-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| macOS Apple Silicon | `clear-dev-disk-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `clear-dev-disk-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+| Linux x64 | `clear-dev-disk-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
+
+macOS 首次打开若提示「无法验证开发者」，在 Finder 里右键 → 打开，或执行 `xattr -dr com.apple.quarantine clear-dev-disk`。
+
+### 从源码构建
+
 需要 Rust 1.95 或更新版本（egui 0.38 的最低要求）。
 
 ```bash
@@ -127,7 +142,7 @@ src/debug.rs     自动化测试钩子（默认不生效）
 `CLEAR_DEV_DISK_AUTOMATION_ROOT`（只扫描这个目录，`scan-delete` 必须配合它使用）、
 `CLEAR_DEV_DISK_SCREENSHOT_DIR`（界面状态变化时把窗口截图存成 BMP）。
 
-GitHub Actions 会在 Linux、macOS、Windows 上运行测试并构建三平台的发布包。
+GitHub Actions 会在 Linux、macOS、Windows 上运行测试；推送 `v*` 标签会构建四个平台的发布包并上传到 [Releases](https://github.com/huihao/clear-dev-disk/releases)。
 
 ## 许可证
 
