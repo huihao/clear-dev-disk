@@ -35,6 +35,8 @@ const COLOR_DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);
 enum Scope {
     Home,
     FullDisk,
+    #[cfg(windows)]
+    Drives,
     Custom,
 }
 
@@ -75,6 +77,8 @@ struct Confirm {
 #[derive(Default)]
 pub struct App {
     scope: Option<Scope>,
+    #[cfg(windows)]
+    selected_drives: HashSet<PathBuf>,
     custom_roots: Vec<PathBuf>,
     custom_input: String,
 
@@ -142,12 +146,48 @@ impl App {
         match self.scope() {
             Scope::Home => rules::home_roots(),
             Scope::FullDisk => rules::full_disk_roots(),
+            #[cfg(windows)]
+            Scope::Drives => rules::drive_roots()
+                .into_iter()
+                .filter(|drive| self.selected_drives.contains(drive))
+                .collect(),
             Scope::Custom => self.custom_roots.clone(),
         }
     }
 
     fn busy(&self) -> bool {
         self.scan.is_some() || self.deleting.is_some()
+    }
+
+    #[cfg(windows)]
+    fn drive_picker(&mut self, ui: &mut egui::Ui) {
+        let drives = rules::drive_roots();
+        self.selected_drives.retain(|drive| drives.contains(drive));
+        let label = if drives.is_empty() {
+            "没有可用盘符".to_owned()
+        } else if self.selected_drives.is_empty() {
+            "选择盘符（可多选）".to_owned()
+        } else {
+            format!("已选 {} 个盘符", self.selected_drives.len())
+        };
+        egui::ComboBox::from_id_salt("drive-picker")
+            .selected_text(label)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                for drive in drives {
+                    let mut checked = self.selected_drives.contains(&drive);
+                    if ui
+                        .checkbox(&mut checked, drive.display().to_string())
+                        .changed()
+                    {
+                        if checked {
+                            self.selected_drives.insert(drive);
+                        } else {
+                            self.selected_drives.remove(&drive);
+                        }
+                    }
+                }
+            });
     }
 
     fn add_custom_root(&mut self) {
@@ -172,8 +212,12 @@ impl App {
     }
 
     fn start_scan(&mut self) {
+        if self.busy() {
+            return;
+        }
         let roots = self.roots();
-        if roots.is_empty() || self.busy() {
+        if roots.is_empty() {
+            self.scan_error = Some("没有可扫描的位置，请检查扫描范围".into());
             return;
         }
         self.result = None;
@@ -190,6 +234,10 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let (worker_progress, worker_cancel) = (Arc::clone(&progress), Arc::clone(&cancel));
         let mut options = ScanOptions::new(roots);
+        #[cfg(windows)]
+        {
+            options.known_on_selected_drives_only = self.scope() == Scope::Drives;
+        }
         if debug::automation_root().is_some() {
             // 自动化测试只扫指定的目录，不带上真实的全局缓存
             options.include_known = false;
@@ -654,11 +702,18 @@ impl App {
             let mut scope = self.scope();
             ui.selectable_value(&mut scope, Scope::Home, "主目录");
             ui.selectable_value(&mut scope, Scope::FullDisk, "整盘");
+            #[cfg(windows)]
+            ui.selectable_value(&mut scope, Scope::Drives, "指定盘符");
             ui.selectable_value(&mut scope, Scope::Custom, "自定义");
             if scope != self.scope() {
                 self.scope = Some(scope);
             }
             ui.add_space(8.0);
+            #[cfg(windows)]
+            if self.scope() == Scope::Drives {
+                ui.add_enabled_ui(!busy, |ui| self.drive_picker(ui));
+                return;
+            }
             if self.scope() == Scope::Custom {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.custom_input)
@@ -710,7 +765,14 @@ impl App {
                     job.started.elapsed().as_secs_f64()
                 ));
             } else {
-                let can_scan = self.deleting.is_none() && !self.roots().is_empty();
+                let has_roots = match self.scope() {
+                    Scope::FullDisk => true,
+                    Scope::Home => !rules::home_roots().is_empty(),
+                    Scope::Custom => !self.custom_roots.is_empty(),
+                    #[cfg(windows)]
+                    Scope::Drives => !self.selected_drives.is_empty(),
+                };
+                let can_scan = self.deleting.is_none() && has_roots;
                 if ui
                     .add_enabled(can_scan, egui::Button::new("开始扫描"))
                     .clicked()
@@ -726,7 +788,7 @@ impl App {
                     ));
                     if result.errors > 0 {
                         ui.label(
-                            RichText::new(format!("{} 个位置无权限访问", result.errors))
+                            RichText::new(format!("{} 个位置访问失败", result.errors))
                                 .weak(),
                         )
                         .on_hover_text("没有权限读取的目录会被跳过；macOS 上可以在「隐私与安全性」里授予完全磁盘访问权限");
@@ -1095,7 +1157,7 @@ impl App {
         if response.should_close() {
             choice = Some(ConfirmChoice::Cancel);
         }
-        if self.auto_confirm && !confirm.need_ack {
+        if std::mem::take(&mut self.auto_confirm) && !confirm.need_ack {
             choice = Some(ConfirmChoice::Permanent);
         }
 
@@ -1110,7 +1172,8 @@ impl App {
                 self.confirm = None;
                 self.start_delete(items, DeleteMode::Permanent);
             }
-            Some(ConfirmChoice::Cancel) | None => self.confirm = None,
+            Some(ConfirmChoice::Cancel) => self.confirm = None,
+            None => {}
         }
     }
 
@@ -1393,4 +1456,52 @@ fn wgpu_options() -> eframe::WgpuConfiguration {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn wgpu_options() -> eframe::WgpuConfiguration {
     eframe::WgpuConfiguration::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_confirmation_stays_open_until_dismissed() {
+        let path = std::env::temp_dir().join(".eslintcache");
+        let mut app = App {
+            result: Some(ScanResult {
+                candidates: vec![scanner::Candidate {
+                    path: path.clone(),
+                    rule: rules::match_file(".eslintcache").unwrap(),
+                    size: 1,
+                    files: 1,
+                }],
+                ..Default::default()
+            }),
+            selected: HashSet::from([path]),
+            ..Default::default()
+        };
+        app.open_confirm();
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| app.confirm_modal(ui.ctx()))
+                .textures_delta
+                .clear();
+            assert_eq!(app.confirm.as_ref().unwrap().items, vec![0]);
+            assert!(app.deleting.is_none());
+        }
+
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.confirm_modal(ui.ctx()))
+            .textures_delta
+            .clear();
+        assert!(app.confirm.is_none());
+    }
 }

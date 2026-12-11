@@ -1218,9 +1218,11 @@ fn is_real_dir(path: &Path) -> bool {
 /// 当前机器上存在的盘符（Windows），其他平台为空。
 #[cfg(windows)]
 pub fn drive_roots() -> Vec<PathBuf> {
+    let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     ('A'..='Z')
-        .map(|c| PathBuf::from(format!("{c}:\\")))
-        .filter(|p| p.is_dir())
+        .enumerate()
+        .filter(|(index, _)| drives & (1 << index) != 0)
+        .map(|(_, letter)| PathBuf::from(format!("{letter}:\\")))
         .collect()
 }
 
@@ -1236,9 +1238,14 @@ pub fn home_roots() -> Vec<PathBuf> {
 
 /// 整盘扫描的根目录。
 pub fn full_disk_roots() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        drive_roots()
-    } else {
+    #[cfg(windows)]
+    {
+        let mut roots = drive_roots();
+        roots.extend(fsutil::windows_folder_volumes());
+        roots
+    }
+    #[cfg(not(windows))]
+    {
         vec![PathBuf::from("/")]
     }
 }

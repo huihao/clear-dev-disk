@@ -77,6 +77,8 @@ pub struct ScanOptions {
     pub roots: Vec<PathBuf>,
     /// 是否同时扫描已知的全局缓存目录、通用缓存根与系统临时目录。
     pub include_known: bool,
+    #[cfg(windows)]
+    pub known_on_selected_drives_only: bool,
 }
 
 impl ScanOptions {
@@ -84,6 +86,8 @@ impl ScanOptions {
         ScanOptions {
             roots,
             include_known: true,
+            #[cfg(windows)]
+            known_on_selected_drives_only: false,
         }
     }
 
@@ -92,7 +96,21 @@ impl ScanOptions {
         ScanOptions {
             roots,
             include_known: false,
+            #[cfg(windows)]
+            known_on_selected_drives_only: false,
         }
+    }
+
+    fn includes_known_root(&self, _path: &Path) -> bool {
+        #[cfg(windows)]
+        if self.include_known && self.known_on_selected_drives_only {
+            return fsutil::windows_volume_root(_path).is_some_and(|volume| {
+                self.roots
+                    .iter()
+                    .any(|root| rules::same_path(root, &volume))
+            });
+        }
+        self.include_known
     }
 }
 
@@ -189,6 +207,10 @@ fn process_dir(ctx: &Ctx, dir: &Path, kind: DirKind, depth: usize) -> DirOutput 
                 ctx.error();
                 continue;
             };
+            #[cfg(windows)]
+            if fsutil::is_mount_point(&path, &meta) {
+                continue;
+            }
             if let Some(id) = fsutil::file_id(&meta) {
                 if !ctx.mark_seen(id) {
                     continue;
@@ -285,8 +307,13 @@ fn size_level(dir: &Path) -> LevelSize {
         }
         if ft.is_dir() {
             let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            #[cfg(windows)]
+            if fsutil::is_mount_point(&path, &meta) {
+                continue;
+            }
             out.size = out.size.saturating_add(fsutil::allocated_size(&meta));
-            out.dirs.push((entry.path(), fsutil::file_id(&meta)));
+            out.dirs.push((path, fsutil::file_id(&meta)));
         } else if ft.is_file() {
             let Ok(meta) = entry.metadata() else { continue };
             out.size = out.size.saturating_add(fsutil::allocated_size(&meta));
@@ -332,9 +359,17 @@ pub fn scan_with_rules(
                         candidates: &mut Vec<Candidate>,
                         level: &mut Vec<(PathBuf, DirKind, usize)>| {
         let Ok(meta) = fs::symlink_metadata(path) else {
+            ctx.error();
             return;
         };
-        if !meta.is_dir() {
+        #[cfg(windows)]
+        let mounted_volume = fsutil::is_mount_point(path, &meta);
+        #[cfg(not(windows))]
+        let mounted_volume = false;
+        if !meta.is_dir() && !mounted_volume {
+            return;
+        }
+        if roots.iter().any(|root| rules::same_path(root, path)) {
             return;
         }
         if let Some(id) = fsutil::file_id(&meta) {
@@ -350,7 +385,12 @@ pub fn scan_with_rules(
         ctx.max_root_depth
             .fetch_max(path.components().count(), Ordering::Relaxed);
         let kind = rules.kind_of(path, &meta);
-        match rules.classify_root(path, &meta) {
+        let rule = if mounted_volume {
+            None
+        } else {
+            rules.classify_root(path, &meta)
+        };
+        match rule {
             Some(rule) => candidates.push(dir_candidate(&ctx, path.to_path_buf(), rule)),
             None => level.push((path.to_path_buf(), kind, path.components().count())),
         }
@@ -358,22 +398,22 @@ pub fn scan_with_rules(
 
     // 落在已知缓存路径内部的扫描根直接跳过：它已经被外层的候选覆盖
     let scope_roots = opts.roots.iter().filter(|root| {
-        !opts.include_known
-            || !rules
-                .known()
-                .iter()
-                .any(|(known, _)| *root != known && root.starts_with(known))
+        !rules.known().iter().any(|(known, _)| {
+            *root != known && root.starts_with(known) && opts.includes_known_root(known)
+        })
     });
     for root in scope_roots {
         add_root(root, &mut candidates, &mut level);
     }
-    if opts.include_known {
-        for (path, _) in rules.known() {
-            add_root(path, &mut candidates, &mut level);
-        }
-        for path in rules.cache_roots.iter().chain(rules.temp_roots.iter()) {
-            add_root(path, &mut candidates, &mut level);
-        }
+    for path in rules
+        .known()
+        .iter()
+        .map(|(path, _)| path)
+        .chain(&rules.cache_roots)
+        .chain(&rules.temp_roots)
+        .filter(|path| opts.includes_known_root(path))
+    {
+        add_root(path, &mut candidates, &mut level);
     }
 
     let mut cancelled = false;
@@ -408,5 +448,22 @@ pub fn scan_with_rules(
         errors: progress.errors.load(Ordering::Relaxed),
         elapsed: start.elapsed(),
         cancelled,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_roots_in_drive_mode_are_limited_to_selected_volumes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let drive = fsutil::windows_volume_root(path).unwrap();
+        let mut options = ScanOptions::new(rules::drive_roots());
+        options.known_on_selected_drives_only = true;
+        assert!(options.includes_known_root(path));
+        options.roots.retain(|root| !rules::same_path(root, &drive));
+        assert!(!options.includes_known_root(path));
     }
 }

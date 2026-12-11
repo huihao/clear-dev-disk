@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "clear-dev-disk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "eframe",
@@ -604,6 +604,7 @@ dependencies = [
  "serial_test",
  "tempfile",
  "trash",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
