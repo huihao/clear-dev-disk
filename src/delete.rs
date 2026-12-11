@@ -1,14 +1,15 @@
 //! 安全删除。
 //!
-//! 删除是不可逆的，所以每个路径在真正动手之前都要过一遍校验：
+//! 每个路径在真正动手之前都要过一遍校验，无论是移到回收站还是永久删除：
 //!
 //! 1. 必须来自本次扫描结果（白名单）；
 //! 2. 必须是真实的文件 / 目录：符号链接、挂载点、特殊文件一律拒绝；
 //! 3. 不能是主目录、已知缓存根或它们的上级目录，不能位于 Git 仓库内部；
 //! 4. 重新走一遍规则表，确认它确实是可清理的内容（防止界面状态出错导致误删）。
 //!
-//! 删除用 `std::fs::remove_dir_all`，它不会跟随符号链接。遇到只读内容
-//! （Go 模块缓存等）会先放开权限再重试一次。
+//! 永久删除用 `std::fs::remove_dir_all`，它不会跟随符号链接。遇到只读内容
+//! （Go 模块缓存等）会先放开权限再重试一次。移到回收站走系统原生实现，
+//! 可从回收站恢复。
 
 use std::collections::HashSet;
 use std::fs;
@@ -30,6 +31,24 @@ pub struct DeleteItem {
     pub path: PathBuf,
     /// 扫描时统计的大小，仅用于展示「已释放」。
     pub size: u64,
+}
+
+/// 删除方式：移到系统回收站（可恢复）或直接永久删除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// 移到系统回收站，可从回收站恢复。
+    Trash,
+    /// 永久删除，无法恢复。
+    Permanent,
+}
+
+impl DeleteMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            DeleteMode::Trash => "移到回收站",
+            DeleteMode::Permanent => "直接删除",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -113,6 +132,24 @@ pub fn validate(path: &Path, allowed: &HashSet<PathBuf>, rules: &RuleSet) -> Res
     Ok(())
 }
 
+/// 把单个路径移到系统回收站。
+///
+/// 在 macOS 上使用 `NSFileManager`（不弹权限、不出提示音、速度更快），
+/// 其余平台用 `trash` 的默认实现（Windows IFileOperation / Linux FreeDesktop 规范）。
+fn trash_path(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash::TrashContext::new();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete(path).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::delete(path).map_err(|e| e.to_string())
+    }
+}
+
 fn remove(path: &Path, is_dir: bool) -> Result<(), String> {
     let attempt = || {
         if is_dir {
@@ -140,12 +177,14 @@ fn remove(path: &Path, is_dir: bool) -> Result<(), String> {
 /// 删除一组候选。`allowed` 应当包含扫描得到的全部候选路径。
 ///
 /// 被另一个待删目录包含的路径会被跳过（外层目录已经覆盖它）。
+/// `mode` 决定是移到系统回收站还是永久删除。
 pub fn delete_items(
     items: &[DeleteItem],
     allowed: &HashSet<PathBuf>,
     rules: &RuleSet,
     progress: &DeleteProgress,
     cancel: &AtomicBool,
+    mode: DeleteMode,
 ) -> DeleteReport {
     let selected: HashSet<&Path> = items.iter().map(|i| i.path.as_path()).collect();
     let mut report = DeleteReport::default();
@@ -166,7 +205,10 @@ pub fn delete_items(
         }
         let result = validate(&item.path, allowed, rules)
             .and_then(|()| fs::symlink_metadata(&item.path).map_err(|e| e.to_string()))
-            .and_then(|meta| remove(&item.path, meta.is_dir()));
+            .and_then(|meta| match mode {
+                DeleteMode::Permanent => remove(&item.path, meta.is_dir()),
+                DeleteMode::Trash => trash_path(&item.path),
+            });
         if result.is_ok() {
             progress.freed.fetch_add(item.size, Ordering::Relaxed);
         }

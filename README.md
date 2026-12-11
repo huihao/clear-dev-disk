@@ -11,7 +11,7 @@ A cross-platform developer disk cleanup tool for Windows, macOS, and Linux, writ
 
 ## Deletion warning
 
-**Deleted files do not go to the Recycle Bin or Trash. This tool provides no undo or recovery feature.** Back up important data, check the full paths, and close programs using the selected directories before deleting. A “Safe” label is a rule-based assessment, not a guarantee that deletion is harmless or that the contents can be regenerated.
+Cleaning offers two modes: **Move to Trash** (recoverable from the system Trash/Recycle Bin) and **Delete permanently** (irreversible). Permanent deletion does not go to the Recycle Bin or Trash, and this tool provides no undo or recovery feature. Back up important data, check the full paths, and close programs using the selected directories before deleting. A “Safe” label is a rule-based assessment, not a guarantee that deletion is harmless or that the contents can be regenerated.
 
 See the [file deletion disclaimer (Chinese)](DISCLAIMER.md) for details.
 
@@ -47,9 +47,10 @@ The GUI currently uses Chinese labels; the corresponding labels are included bel
    Known global cache locations, such as `~/.cargo/registry`, `~/Library/Caches`, and system temporary directories, are always scanned as well.
 2. Click **Start scan (开始扫描)**. The left panel shows category totals; the results list shows names, paths, categories, risk levels, file counts, and disk usage.
 3. Select items to clean. Filter by category or path, or use **Select all safe items (全选安全项)** / **Select all listed items (全选当前列表)**.
-4. Click **Delete selected… (删除所选…)**, review the list in the dialog, and click **Confirm deletion (确认删除)**.
-   If any selected item is labeled “Caution,” first check **I have confirmed these contents can be deleted (我已确认这些内容可以删除)**.
-5. After deletion, the tool reports space freed and failed items, typically caused by insufficient permissions or files in use.
+4. Click **Clean selected… (清理所选…)**, review the list, then choose **Move to Trash (移到回收站)** (recoverable) or **Delete permanently (直接删除)**.
+   If any selected item is labeled “Caution,” check **I have confirmed these contents can be deleted (我已确认这些内容可以删除)** before deleting permanently.
+5. After cleaning, the tool reports space freed and failed items, typically caused by insufficient permissions or files in use.
+   Every operation is appended to the log; click **Operation log (操作日志)** in the top-right corner to review past deletions.
 
 ## What it finds
 
@@ -128,7 +129,8 @@ Source layout:
 ```text
 src/rules.rs     Cleanup rules: categories, risks, known paths, exclusions
 src/scanner.rs   Parallel scanning engine
-src/delete.rs    Deletion with validation
+src/delete.rs    Deletion with validation (move to Trash / delete permanently)
+src/log.rs       Operation log: history of past cleanups
 src/gui.rs       Graphical interface
 src/cli.rs       CLI entry point and headless scanning
 src/fsutil.rs    Cross-platform file identifiers, disk usage, path display
@@ -140,6 +142,8 @@ Automation hooks are enabled only through environment variables and support unat
 - `CLEAR_DEV_DISK_AUTOMATION`: `scan` / `scan-safe` / `scan-confirm` / `scan-delete`.
 - `CLEAR_DEV_DISK_AUTOMATION_ROOT`: restricts automation scanning to this directory; required for `scan-delete`.
 - `CLEAR_DEV_DISK_SCREENSHOT_DIR`: saves window screenshots as BMP files when the GUI state changes.
+
+The “move to Trash” integration test (`tests/trash.rs`) runs on Linux only: it redirects `XDG_DATA_HOME` to a temporary directory to verify files actually enter the FreeDesktop trash instead of being deleted permanently.
 
 GitHub Actions runs tests on Linux, macOS, and Windows. Pushing a `v*` tag builds the release archives for all four targets and publishes them to [Releases](https://github.com/huihao/clear-dev-disk/releases).
 

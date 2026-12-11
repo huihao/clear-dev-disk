@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
-use clear_dev_disk::delete::{self, DeleteItem, DeleteProgress};
+use clear_dev_disk::delete::{self, DeleteItem, DeleteMode, DeleteProgress};
 use clear_dev_disk::rules::{Category, DirKind, Risk, Rule, RuleSet};
 use clear_dev_disk::scanner::{self, ScanOptions, ScanProgress};
 
@@ -422,6 +422,7 @@ fn delete(
         rules,
         &DeleteProgress::default(),
         &AtomicBool::new(false),
+        DeleteMode::Permanent,
     )
 }
 

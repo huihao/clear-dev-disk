@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, Id, Layout, RichText, Sense, Vec2};
 
 use crate::debug::{self, Automation};
-use crate::delete::{self, DeleteItem, DeleteProgress, DeleteReport};
-use crate::fsutil::{display_path, format_size};
+use crate::delete::{self, DeleteItem, DeleteMode, DeleteProgress, DeleteReport};
+use crate::fsutil::{display_path, format_size, open_in_file_manager};
+use crate::log::{self, LogEntry};
 use crate::rules::{self, Category, Risk, RuleSet};
 use crate::scanner::{self, Candidate, ScanOptions, ScanProgress, ScanResult};
 
@@ -43,6 +44,14 @@ enum Sort {
     Path,
 }
 
+/// 确认对话框里用户的选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmChoice {
+    Trash,
+    Permanent,
+    Cancel,
+}
+
 struct ScanJob {
     rx: Receiver<ScanResult>,
     progress: Arc<ScanProgress>,
@@ -54,6 +63,7 @@ struct DeleteJob {
     rx: Receiver<DeleteReport>,
     progress: Arc<DeleteProgress>,
     cancel: Arc<AtomicBool>,
+    mode: DeleteMode,
 }
 
 struct Confirm {
@@ -82,9 +92,16 @@ pub struct App {
     confirm: Option<Confirm>,
     deleting: Option<DeleteJob>,
     report: Option<DeleteReport>,
+    last_delete_mode: Option<DeleteMode>,
     automation: Option<Automation>,
     /// 自动化测试：确认对话框打开后直接点「确认删除」。
     auto_confirm: bool,
+
+    show_history: bool,
+    history: Vec<LogEntry>,
+    history_error: Option<String>,
+    /// 「清空日志」的二次确认：第一次点击后置真，第二次点击才真正清空。
+    clear_log_armed: bool,
 }
 
 impl App {
@@ -165,6 +182,7 @@ impl App {
         self.category_filter = None;
         self.confirm = None;
         self.report = None;
+        self.last_delete_mode = None;
         self.scan_error = None;
 
         let progress = Arc::new(ScanProgress::default());
@@ -187,7 +205,7 @@ impl App {
         });
     }
 
-    fn start_delete(&mut self, items: Vec<usize>) {
+    fn start_delete(&mut self, items: Vec<usize>, mode: DeleteMode) {
         let Some(result) = &self.result else { return };
         let items: Vec<DeleteItem> = items
             .iter()
@@ -214,12 +232,14 @@ impl App {
                 &rules,
                 &worker_progress,
                 &worker_cancel,
+                mode,
             ));
         });
         self.deleting = Some(DeleteJob {
             rx,
             progress,
             cancel,
+            mode,
         });
     }
 
@@ -254,11 +274,17 @@ impl App {
             }
         }
         if let Some(job) = &self.deleting {
+            let mode = job.mode;
             match job.rx.try_recv() {
                 Ok(report) => {
                     self.deleting = None;
                     self.apply_report(&report);
+                    if let Err(error) = log::record(&report, mode) {
+                        self.history_error = Some(format!("写入操作日志失败：{error}"));
+                    }
+                    self.last_delete_mode = Some(mode);
                     self.report = Some(report);
+                    self.reload_history();
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(120)),
                 Err(TryRecvError::Disconnected) => {
@@ -286,6 +312,29 @@ impl App {
             self.selected.remove(&outcome.path);
         }
         self.visible_dirty = true;
+    }
+
+    /// 打开操作日志窗口，并从磁盘重新加载历史。
+    fn open_history(&mut self) {
+        self.reload_history();
+        self.show_history = true;
+    }
+
+    fn reload_history(&mut self) {
+        match log::history_file() {
+            Some(path) => match log::load_from(&path) {
+                Ok(entries) => {
+                    self.history = entries;
+                    self.history_error = None;
+                }
+                Err(error) => {
+                    self.history_error = Some(format!("读取操作日志失败：{error}"));
+                }
+            },
+            None => {
+                self.history_error = Some("找不到操作日志的存储位置".into());
+            }
+        }
     }
 
     fn rebuild_visible(&mut self) {
@@ -402,6 +451,20 @@ fn risk_color(risk: Risk) -> Color32 {
     match risk {
         Risk::Safe => COLOR_SAFE,
         Risk::Caution => COLOR_CAUTION,
+    }
+}
+
+fn history_mode_text(mode: DeleteMode) -> &'static str {
+    match mode {
+        DeleteMode::Trash => "回收站",
+        DeleteMode::Permanent => "永久删除",
+    }
+}
+
+fn history_mode_color(mode: DeleteMode) -> Color32 {
+    match mode {
+        DeleteMode::Trash => COLOR_SAFE,
+        DeleteMode::Permanent => COLOR_DANGER,
     }
 }
 
@@ -573,6 +636,9 @@ impl App {
             ui.heading("Clear Dev Disk");
             ui.label(RichText::new("开发者缓存 / 依赖 / 临时文件清理").weak());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("操作日志").clicked() {
+                    self.open_history();
+                }
                 ui.label(
                     RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .small()
@@ -904,7 +970,7 @@ impl App {
             ui.strong(format!("已选 {count} 项，{}", format_size(size)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let delete_button =
-                    egui::Button::new(RichText::new("删除所选…").color(Color32::WHITE))
+                    egui::Button::new(RichText::new("清理所选…").color(Color32::WHITE))
                         .fill(COLOR_DANGER);
                 if ui.add_enabled(!busy && count > 0, delete_button).clicked() {
                     self.open_confirm();
@@ -932,7 +998,7 @@ impl App {
         ui.add_space(6.0);
     }
 
-    /// 二次确认：点「删除所选…」之后，必须在这个对话框里再点一次「确认删除」。
+    /// 二次确认：点「清理所选…」之后，在这个对话框里选择「移到回收站」或「直接删除」。
     fn confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &mut self.confirm else {
             return;
@@ -953,15 +1019,20 @@ impl App {
             .filter(|c| c.rule.risk == Risk::Caution)
             .count();
 
-        let mut decision = None;
+        let mut choice = None;
         let response = egui::Modal::new(Id::unique("confirm-delete")).show(ctx, |ui| {
             ui.set_width(760.0);
-            ui.heading("确认删除");
+            ui.heading("清理所选项目");
             ui.label(format!(
-                "即将永久删除以下 {} 项内容，共 {}。删除后无法恢复。",
+                "即将清理以下 {} 项内容，共 {}。",
                 items.len(),
                 format_size(total)
             ));
+            ui.label(
+                RichText::new("移到回收站可恢复；直接删除为永久删除，无法恢复。")
+                    .small()
+                    .weak(),
+            );
             ui.add_space(4.0);
 
             egui::ScrollArea::vertical()
@@ -1003,33 +1074,43 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let enabled = !confirm.need_ack || confirm.acknowledged;
-                    let button = egui::Button::new(RichText::new("确认删除").color(Color32::WHITE)).fill(COLOR_DANGER);
-                    if ui.add_enabled(enabled, button).clicked() {
-                        decision = Some(true);
+                    let permanent = egui::Button::new(RichText::new("直接删除").color(Color32::WHITE))
+                        .fill(COLOR_DANGER);
+                    if ui
+                        .add_enabled(!confirm.need_ack || confirm.acknowledged, permanent)
+                        .clicked()
+                    {
+                        choice = Some(ConfirmChoice::Permanent);
+                    }
+                    if ui.button("移到回收站").clicked() {
+                        choice = Some(ConfirmChoice::Trash);
                     }
                     if ui.button("取消").clicked() {
-                        decision = Some(false);
+                        choice = Some(ConfirmChoice::Cancel);
                     }
                 });
             });
         });
         // 点击对话框外面或按 Esc 都视为取消
         if response.should_close() {
-            decision = Some(false);
+            choice = Some(ConfirmChoice::Cancel);
         }
         if self.auto_confirm && !confirm.need_ack {
-            decision = Some(true);
+            choice = Some(ConfirmChoice::Permanent);
         }
 
-        match decision {
-            Some(true) => {
+        match choice {
+            Some(ConfirmChoice::Trash) => {
                 let items = std::mem::take(&mut confirm.items);
                 self.confirm = None;
-                self.start_delete(items);
+                self.start_delete(items, DeleteMode::Trash);
             }
-            Some(false) => self.confirm = None,
-            None => {}
+            Some(ConfirmChoice::Permanent) => {
+                let items = std::mem::take(&mut confirm.items);
+                self.confirm = None;
+                self.start_delete(items, DeleteMode::Permanent);
+            }
+            Some(ConfirmChoice::Cancel) | None => self.confirm = None,
         }
     }
 
@@ -1038,7 +1119,7 @@ impl App {
         let mut stop = false;
         egui::Modal::new(Id::unique("deleting")).show(ctx, |ui| {
             ui.set_min_width(420.0);
-            ui.heading("正在删除");
+            ui.heading("正在清理");
             let done = job.progress.done.load(Ordering::Relaxed);
             let total = job.progress.total.load(Ordering::Relaxed).max(1);
             ui.add(
@@ -1066,15 +1147,22 @@ impl App {
         let response = egui::Modal::new(Id::unique("delete-report")).show(ctx, |ui| {
             ui.set_min_width(560.0);
             ui.heading(if failures.is_empty() {
-                "删除完成"
+                "清理完成"
             } else {
-                "删除完成（部分失败）"
+                "清理完成（部分失败）"
             });
             ui.label(format!(
-                "成功删除 {} 项，释放 {}。",
+                "成功清理 {} 项，释放 {}。",
                 report.deleted(),
                 format_size(report.freed())
             ));
+            if let Some(mode) = self.last_delete_mode {
+                ui.label(
+                    RichText::new(format!("方式：{}", mode.name()))
+                        .small()
+                        .weak(),
+                );
+            }
             if report.cancelled {
                 ui.colored_label(COLOR_CAUTION, "已停止，剩余项目未处理。");
             }
@@ -1103,6 +1191,108 @@ impl App {
             self.report = None;
         }
     }
+
+    /// 操作日志窗口：列出历史清理记录，最新的在最上面。
+    fn history_window(&mut self, ctx: &egui::Context) {
+        if !self.show_history {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("操作日志")
+            .id(Id::unique("history"))
+            .open(&mut open)
+            .default_width(720.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if let Some(path) = log::history_file() {
+                    ui.label(
+                        RichText::new(format!("日志文件：{}", display_path(&path)))
+                            .small()
+                            .weak(),
+                    );
+                }
+                if let Some(error) = &self.history_error {
+                    ui.colored_label(COLOR_CAUTION, error);
+                }
+                ui.horizontal(|ui| {
+                    if let Some(dir) = log::history_dir() {
+                        if ui.button("打开日志目录").clicked() {
+                            if let Err(error) = open_in_file_manager(&dir) {
+                                self.history_error = Some(format!("打开日志目录失败：{error}"));
+                            }
+                        }
+                    }
+                    if !self.history.is_empty() {
+                        let label = if self.clear_log_armed {
+                            "再次点击确认清空"
+                        } else {
+                            "清空日志"
+                        };
+                        if ui.button(label).clicked() {
+                            if self.clear_log_armed {
+                                self.clear_log_armed = false;
+                                if let Some(path) = log::history_file() {
+                                    if let Err(error) = log::clear(&path) {
+                                        self.history_error = Some(format!("清空日志失败：{error}"));
+                                    }
+                                }
+                                self.reload_history();
+                            } else {
+                                self.clear_log_armed = true;
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                if self.history.is_empty() {
+                    ui.label("还没有清理记录。");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for entry in self.history.iter().rev() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(entry.time_text()).monospace().small().weak(),
+                                    );
+                                    ui.label(
+                                        RichText::new(history_mode_text(entry.mode))
+                                            .small()
+                                            .color(history_mode_color(entry.mode)),
+                                    );
+                                    if entry.ok {
+                                        ui.label(RichText::new("成功").small().color(COLOR_SAFE));
+                                    } else {
+                                        ui.label(RichText::new("失败").small().color(COLOR_DANGER));
+                                    }
+                                    ui.label(RichText::new(format_size(entry.size)).small());
+                                });
+                                let text = entry.path.to_string_lossy();
+                                let label = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(text.as_ref()).monospace().small(),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(text.as_ref());
+                                if label.clicked() {
+                                    ui.ctx().copy_text(text.into_owned());
+                                }
+                                if let Some(error) = &entry.error {
+                                    ui.label(RichText::new(error).small().color(COLOR_CAUTION));
+                                }
+                                ui.separator();
+                            }
+                        });
+                }
+            });
+        if !open {
+            self.show_history = false;
+            self.clear_log_armed = false;
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -1129,6 +1319,7 @@ impl eframe::App for App {
         self.confirm_modal(&ctx);
         self.delete_modal(&ctx);
         self.report_modal(&ctx);
+        self.history_window(&ctx);
 
         debug::maybe_screenshot(
             &ctx,
