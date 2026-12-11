@@ -1,6 +1,6 @@
 [package]
 name = "clear-dev-disk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 description = "跨平台开发者磁盘清理工具：扫描本地缓存、依赖与临时文件，一键释放空间"
