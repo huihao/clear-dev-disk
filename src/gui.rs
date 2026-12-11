@@ -19,7 +19,7 @@ use crate::fsutil::{display_path, format_size};
 use crate::rules::{self, Category, Risk, RuleSet};
 use crate::scanner::{self, Candidate, ScanOptions, ScanProgress, ScanResult};
 
-const ROW_HEIGHT: f32 = 38.0;
+const ROW_HEIGHT: f32 = 46.0;
 const COL_CHECK: f32 = 26.0;
 const COL_CATEGORY: f32 = 116.0;
 const COL_RISK: f32 = 52.0;
@@ -78,6 +78,7 @@ pub struct App {
     search: String,
     sort: Option<Sort>,
 
+    path_details: Option<PathBuf>,
     confirm: Option<Confirm>,
     deleting: Option<DeleteJob>,
     report: Option<DeleteReport>,
@@ -87,6 +88,31 @@ pub struct App {
 }
 
 impl App {
+    fn path_details_window(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.path_details.as_ref() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("完整路径")
+            .id(Id::unique("path-details"))
+            .open(&mut open)
+            .default_width(640.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        full_path_label(ui, path);
+                    });
+                if ui.button("复制完整路径").clicked() {
+                    ctx.copy_text(path.to_string_lossy().into_owned());
+                }
+            });
+        if !open {
+            self.path_details = None;
+        }
+    }
+
     fn scope(&self) -> Scope {
         self.scope.unwrap_or(Scope::Home)
     }
@@ -379,6 +405,15 @@ fn risk_color(risk: Risk) -> Color32 {
     }
 }
 
+/// Show the absolute path without home-directory abbreviation or ellipsis.
+fn full_path_label(ui: &mut egui::Ui, path: &Path) {
+    ui.add(
+        egui::Label::new(RichText::new(path.to_string_lossy()).monospace().size(14.0))
+            .wrap()
+            .selectable(true),
+    );
+}
+
 fn path_column_width(available: f32, spacing: f32) -> f32 {
     (available - COL_CHECK - COL_CATEGORY - COL_RISK - COL_FILES - COL_SIZE - spacing * 5.0)
         .max(160.0)
@@ -389,6 +424,7 @@ fn draw_row(
     candidate: &Candidate,
     selected: &mut HashSet<PathBuf>,
     path_width: f32,
+    path_details: &mut Option<PathBuf>,
 ) {
     ui.horizontal(|ui| {
         let mut checked = selected.contains(&candidate.path);
@@ -411,13 +447,9 @@ fn draw_row(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| display_path(&candidate.path));
-        let parent = candidate
-            .path
-            .parent()
-            .map(display_path)
-            .unwrap_or_default();
+        let full_path = candidate.path.to_string_lossy().into_owned();
 
-        // 名称 + 所在目录两行；整格固定宽度，悬停显示完整路径
+        // Keep virtualized rows compact; clicking the path opens a wrapped full view.
         let name_cell = ui.vertical(|ui| {
             cell(
                 ui,
@@ -426,19 +458,22 @@ fn draw_row(
                 RichText::new(name).strong(),
                 Align::Min,
             );
-            cell(
+            let response = fixed_cell(
                 ui,
                 path_width,
-                14.0,
-                RichText::new(parent).small().weak(),
-                Align::Min,
+                22.0,
+                egui::Label::new(RichText::new(&full_path).monospace().size(14.0))
+                    .truncate()
+                    .sense(Sense::click()),
             );
+            if response.clicked() {
+                *path_details = Some(candidate.path.clone());
+            }
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
         });
         name_cell.response.on_hover_text(format!(
-            "{}\n{}（{} 个文件）",
-            display_path(&candidate.path),
-            candidate.rule.desc,
-            candidate.files
+            "{}\n点击路径查看完整内容并复制\n{}（{} 个文件）",
+            full_path, candidate.rule.desc, candidate.files
         ));
 
         cell(
@@ -844,11 +879,18 @@ impl App {
         let candidates = &result.candidates;
         let visible = &self.visible;
         let selected = &mut self.selected;
+        let path_details = &mut self.path_details;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
                 for i in range {
-                    draw_row(ui, &candidates[visible[i]], selected, path_width);
+                    draw_row(
+                        ui,
+                        &candidates[visible[i]],
+                        selected,
+                        path_width,
+                        path_details,
+                    );
                 }
             });
     }
@@ -913,7 +955,7 @@ impl App {
 
         let mut decision = None;
         let response = egui::Modal::new(Id::unique("confirm-delete")).show(ctx, |ui| {
-            ui.set_min_width(620.0);
+            ui.set_width(760.0);
             ui.heading("确认删除");
             ui.label(format!(
                 "即将永久删除以下 {} 项内容，共 {}。删除后无法恢复。",
@@ -925,9 +967,9 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(260.0)
                 .auto_shrink([false, false])
-                .show_rows(ui, 22.0, items.len(), |ui, range| {
-                    for i in range {
-                        if let Some(c) = result.candidates.get(items[i]) {
+                .show(ui, |ui| {
+                    for &index in items {
+                        if let Some(c) = result.candidates.get(index) {
                             ui.horizontal(|ui| {
                                 ui.add_sized(
                                     [COL_SIZE, 20.0],
@@ -937,8 +979,12 @@ impl App {
                                     [COL_RISK, 20.0],
                                     egui::Label::new(RichText::new(c.rule.risk.name()).color(risk_color(c.rule.risk))),
                                 );
-                                ui.add(egui::Label::new(display_path(&c.path)).truncate());
                             });
+                            full_path_label(ui, &c.path);
+                            if ui.small_button("复制路径").clicked() {
+                                ui.ctx().copy_text(c.path.to_string_lossy().into_owned());
+                            }
+                            ui.separator();
                         }
                     }
                 });
@@ -1079,6 +1125,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.category_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.table_panel(ui));
 
+        self.path_details_window(&ctx);
         self.confirm_modal(&ctx);
         self.delete_modal(&ctx);
         self.report_modal(&ctx);

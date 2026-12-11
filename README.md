@@ -1,122 +1,133 @@
 # Clear Dev Disk
 
-跨平台（Windows / macOS / Linux）的开发者磁盘清理工具：用 Rust 编写，快速扫描本地缓存、本地依赖与临时文件，列出它们占用的空间，确认后一键删除。
+**English** | [简体中文](README.zh-CN.md)
 
-- 并行扫描，速度与 `du` 相当；
-- 只列出**可以重新生成**的内容：缓存、依赖、构建产物、临时文件。源代码、文档、Git 仓库不会被列出；
-- 每项都标注风险等级，删除前有二次确认和多重校验；
-- 图形界面基于 [egui](https://github.com/emilk/egui)，不需要额外安装运行时。
+A cross-platform developer disk cleanup tool for Windows, macOS, and Linux, written in Rust. Scan local caches, dependencies, and temporary files, review their disk usage, and delete selected items after confirmation.
 
-## 快速开始
+- Parallel scanning with performance comparable to `du`.
+- Rules identify caches, dependencies, build artifacts, and temporary files that can usually be regenerated. Candidate directories may still contain important data; review each item.
+- Risk labels, confirmation dialogs, and multiple checks before deletion.
+- A GUI built with [egui](https://github.com/emilk/egui), with no additional runtime to install.
 
-需要 Rust 1.95 或更新版本（egui 0.38 的最低要求）。
+## Deletion warning
+
+**Deleted files do not go to the Recycle Bin or Trash. This tool provides no undo or recovery feature.** Back up important data, check the full paths, and close programs using the selected directories before deleting. A “Safe” label is a rule-based assessment, not a guarantee that deletion is harmless or that the contents can be regenerated.
+
+See the [file deletion disclaimer (Chinese)](DISCLAIMER.md) for details.
+
+## Quick start
+
+Requires Rust 1.95 or later (the minimum required by egui 0.38).
 
 ```bash
-cargo run --release            # 打开图形界面
-cargo run --release -- --scan  # 不开界面，只读扫描并打印结果
+cargo run --release           # Open the GUI
+cargo run --release -- --scan # Read-only scan and print results without the GUI
 ```
 
-## 使用
+## Usage
 
-1. 选择扫描范围：**主目录**（最快）、**整盘**（所有磁盘）或**自定义**（一个或多个目录）。
-   已知的全局缓存目录（`~/.cargo/registry`、`~/Library/Caches`、系统临时目录等）始终会被扫描。
-2. 点击 **开始扫描**。左侧是分类汇总，中间是结果列表：名称、路径、分类、风险、文件数、占用空间。
-3. 勾选要清理的项。可以按分类筛选、按路径过滤，也可以用 **全选安全项** / **全选当前列表**。
-4. 点击 **删除所选…**，在弹出的对话框里核对清单后点 **确认删除**（二次确认）。
-   如果选了「谨慎」级别的项目，需要先勾选「我已确认这些内容可以删除」。
-5. 删除完成后会显示释放的空间和失败项（失败原因通常是权限不足或文件被占用）。
+The GUI currently uses Chinese labels; the corresponding labels are included below.
 
-## 它会找什么
+1. Choose a scan scope: **Home directory (主目录)**, **All disks (整盘)**, or **Custom (自定义)** for one or more directories.
+   Known global cache locations, such as `~/.cargo/registry`, `~/Library/Caches`, and system temporary directories, are always scanned as well.
+2. Click **Start scan (开始扫描)**. The left panel shows category totals; the results list shows names, paths, categories, risk levels, file counts, and disk usage.
+3. Select items to clean. Filter by category or path, or use **Select all safe items (全选安全项)** / **Select all listed items (全选当前列表)**.
+4. Click **Delete selected… (删除所选…)**, review the list in the dialog, and click **Confirm deletion (确认删除)**.
+   If any selected item is labeled “Caution,” first check **I have confirmed these contents can be deleted (我已确认这些内容可以删除)**.
+5. After deletion, the tool reports space freed and failed items, typically caused by insufficient permissions or files in use.
 
-| 分类 | 例子 | 风险 |
+## What it finds
+
+| Category | Examples | Risk |
 | --- | --- | --- |
-| Rust | `target/`（旁边有 `Cargo.toml`）、`~/.cargo/registry`、`~/.cargo/git` | 安全 |
-| Node.js | `node_modules/`、`~/.npm/_cacache`、pnpm / Yarn / Bun 缓存、`.next`、`.nuxt`、`.turbo`、`.parcel-cache` | 缓存安全；依赖谨慎 |
-| Python | `__pycache__/`、`.pytest_cache/`、`.mypy_cache/`、`.ruff_cache/`、`*.egg-info`、pip / uv / Poetry 缓存 | 缓存安全；`.venv`、`venv`、`.tox` 谨慎 |
-| JVM | `~/.gradle/caches`、`~/.m2/repository`、项目里的 `.gradle/` 与 `build/` | 谨慎 |
-| Go | `~/go/pkg/mod`、Go 构建缓存 | 模块谨慎；构建缓存安全 |
-| C/C++ 等原生 | `CMakeFiles/`、`cmake-build-*`、`build/`（内含 `CMakeCache.txt`）、ccache / sccache、`.zig-cache` | 缓存安全；构建目录谨慎 |
-| .NET | `bin/`、`obj/`（旁边有 `*.csproj`） | 谨慎 |
-| Xcode / Apple | DerivedData、模拟器缓存、设备符号文件 | 缓存安全；符号文件谨慎 |
-| 移动端 | `Pods/`、`.dart_tool/`、`.cxx/`、`~/.pub-cache` | 缓存安全；依赖谨慎 |
-| IDE / 编辑器 | VS Code、Cursor、JetBrains 缓存 | 安全 |
-| 浏览器自动化 | Playwright、Puppeteer、Cypress、Selenium | 谨慎（需重新下载） |
-| Docker | `~/.docker/buildx` | 安全 |
-| AI / 模型 | HuggingFace、PyTorch、Whisper、Ollama 模型 | 谨慎（需重新下载） |
-| 应用缓存 | `~/.cache/*`、`~/Library/Caches/*` 下的每个一级目录 | 谨慎 |
-| 临时文件 | 系统临时目录里 24 小时以上没有改动的内容 | 谨慎 |
+| Rust | `target/` next to `Cargo.toml`, `~/.cargo/registry`, `~/.cargo/git` | Safe |
+| Node.js | `node_modules/`, `~/.npm/_cacache`, pnpm / Yarn / Bun caches, `.next`, `.nuxt`, `.turbo`, `.parcel-cache` | Safe for caches; caution for dependencies |
+| Python | `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `*.egg-info`, pip / uv / Poetry caches | Safe for caches; caution for `.venv`, `venv`, `.tox` |
+| JVM | `~/.gradle/caches`, `~/.m2/repository`, project `.gradle/` and `build/` | Caution |
+| Go | `~/go/pkg/mod`, Go build cache | Caution for modules; safe for build cache |
+| C/C++ and other native tools | `CMakeFiles/`, `cmake-build-*`, `build/` containing `CMakeCache.txt`, ccache / sccache, `.zig-cache` | Safe for caches; caution for build directories |
+| .NET | `bin/`, `obj/` next to `*.csproj` | Caution |
+| Xcode / Apple | DerivedData, simulator caches, device symbols | Safe for caches; caution for symbols |
+| Mobile | `Pods/`, `.dart_tool/`, `.cxx/`, `~/.pub-cache` | Safe for caches; caution for dependencies |
+| IDEs / editors | VS Code, Cursor, JetBrains caches | Safe |
+| Browser automation | Playwright, Puppeteer, Cypress, Selenium | Caution; requires downloading again |
+| Docker | `~/.docker/buildx` | Safe |
+| AI / models | HuggingFace, PyTorch, Whisper, Ollama models | Caution; requires downloading again |
+| Application caches | Each immediate subdirectory of `~/.cache/*` and `~/Library/Caches/*` | Caution |
+| Temporary files | Contents in system temporary directories not modified for at least 24 hours | Caution |
 
-完整规则在 [`src/rules.rs`](src/rules.rs)，按「已知路径 → 缓存根 / 临时根的子项 → 目录名规则」三类匹配。
-容易误伤的通用名字（`target`、`build`、`bin`、`obj`、`dist`、`venv`）必须同时满足标记文件校验，例如
-`target` 旁边必须有 `Cargo.toml`，`venv` 里必须有 `pyvenv.cfg`，否则宁可漏掉也不误删。
+The full rules are in [`src/rules.rs`](src/rules.rs). Matching uses known paths, children of cache / temporary roots, and directory-name rules.
+Common names that could match unrelated content (`target`, `build`, `bin`, `obj`, `dist`, `venv`) also require marker-file checks.
+For example, `target` must have a neighboring `Cargo.toml`, and `venv` must contain `pyvenv.cfg`; otherwise the candidate is skipped.
 
-### 风险等级
+### Risk levels
 
-- **安全**：纯缓存，删除后工具会自动重新生成。默认可以用「全选安全项」一键选中。
-- **谨慎**：删除后需要重新下载 / 重新构建，或者可能有程序正在使用。默认不勾选，请逐项确认。
+- **Safe (安全)**: Rules identify a cache that can usually be regenerated. This does not guarantee that it contains no important data. “Select all safe items” selects these entries, but you should still review them before deleting.
+- **Caution (谨慎)**: May require downloading or rebuilding, or may be in use by a program. Unselected by default; review each item.
 
-## 安全设计
+## Safety measures
 
-- **不跟随符号链接**，删除时也不会。
-- 用「设备号 + inode」给目录去重：macOS 的 firmlink、绑定挂载造成的重复目录只算一次，遍历也不会陷入环。
-- **不进入**已安装的软件、应用数据、版本管理器、IDE 扩展和容器存储（`/Applications`、`Program Files`、
-  `~/Library/Application Support`、`~/.vscode/extensions`、`/var/lib/docker` 等）。这些地方常常有同名的
-  `node_modules`，删掉会破坏软件本身。
-- 删除前逐项校验：必须来自本次扫描结果；不能是符号链接、挂载点、Git 仓库内部、主目录或缓存根目录；
-  还要重新走一遍规则表确认它确实是可清理的内容。
-- 临时目录只列出 24 小时以上没有改动的内容，避免删掉正在使用的文件。
-- 删除用 `std::fs::remove_dir_all`；遇到只读内容（Go 模块缓存等）会先放开权限再重试一次。
+- **Symbolic links are not followed**, including during deletion.
+- Directories are deduplicated using device and inode identifiers, avoiding duplicate traversal and cycles from macOS firmlinks and bind mounts.
+- Installed software, application data, version managers, IDE extensions, and container storage are **excluded** from traversal, including `/Applications`, `Program Files`, `~/Library/Application Support`, `~/.vscode/extensions`, and `/var/lib/docker`. These locations may contain dependencies such as `node_modules` that are essential to installed applications.
+- Each item is validated before deletion: it must come from the current scan and must not be a symbolic link, mount point, path inside `.git`, home directory, or protected cache root. Cleanup rules are checked again.
+- Temporary-directory entries must not have been modified for at least 24 hours to reduce the risk of removing files in use.
+- Deletion uses `std::fs::remove_dir_all`. For read-only contents, such as Go module caches, the tool makes them writable and retries once.
 
-## 命令行
+## Command line
 
-```
-clear-dev-disk                 打开图形界面
-clear-dev-disk --scan [选项]   只读扫描并打印结果（不会删除任何东西）
+```text
+clear-dev-disk                  Open the GUI
+clear-dev-disk --scan [options] Read-only scan and print results (no deletion)
 
-  --root <目录>    扫描指定目录，可重复传入；默认扫描主目录
-  --all            扫描整盘
-  --json           以 JSON 输出
-  -h, --help       显示帮助
-  -V, --version    显示版本
+  --root <directory> Scan a directory; repeatable; defaults to the home directory
+  --all              Scan all disks
+  --json             Output JSON
+  -h, --help         Show help
+  -V, --version      Show version
 ```
 
-## 各平台说明
+## Platform notes
 
-- **macOS**：整盘扫描时，「桌面」「文稿」等目录需要给终端或本程序授予「完全磁盘访问权限」，
-  否则这些位置会被跳过（界面上会显示无权限访问的数量）。系统级缓存（如 `/Library/...`、`/var/cache/...`）需要 root 权限才能删除。
-- **Windows**：程序以图形子系统运行，不会弹出控制台窗口。`--scan` 的输出在 PowerShell 里或重定向到文件时可见，在 `cmd.exe` 里看不到。
-- **Linux**：界面渲染需要 Vulkan 或 OpenGL。系统级缓存需要 root 权限。
+- **macOS**: Scanning locations such as Desktop and Documents may require granting Full Disk Access to the terminal or app. Inaccessible locations are skipped, and the GUI reports their count. Deleting system caches such as `/Library/...` and `/var/cache/...` requires root privileges.
+- **Windows**: The app runs as a GUI application without a console window. `--scan` output is visible in PowerShell or when redirected to a file, but not in `cmd.exe`.
+- **Linux**: GUI rendering requires Vulkan or OpenGL. Deleting system caches requires root privileges.
 
-## 已知限制
+## Known limitations
 
-- 「占用空间」在 Unix 上取磁盘块大小（`st_blocks`），Windows 上取文件长度；硬链接会被重复计算。
-- 「谨慎」级别里可能包含某些工具自带的依赖（例如 `~/.opencode/node_modules`）。它们标为谨慎且默认不勾选，删除前请确认路径。
-- 规则是静态表，新出现的工具需要手动补充。
-- 扫描速度取决于文件系统的元数据读取速度，增加线程数不会更快。
+- Disk usage uses allocated disk blocks (`st_blocks`) on Unix and file lengths on Windows. Hard links may be counted more than once.
+- “Caution” entries may include dependencies bundled with tools, such as `~/.opencode/node_modules`. They are unselected by default; check their paths before deleting.
+- Rules are a static table and must be updated manually to support new tools.
+- Scan speed depends on filesystem metadata access; adding threads does not necessarily improve performance.
 
-## 开发
+## Development
 
 ```bash
-cargo test          # 单元测试 + 扫描 / 删除的集成测试
+cargo test          # Unit tests and scan / deletion integration tests
 cargo clippy --all-targets
 cargo fmt --check
 ```
 
-目录结构：
+Source layout:
 
+```text
+src/rules.rs     Cleanup rules: categories, risks, known paths, exclusions
+src/scanner.rs   Parallel scanning engine
+src/delete.rs    Deletion with validation
+src/gui.rs       Graphical interface
+src/cli.rs       CLI entry point and headless scanning
+src/fsutil.rs    Cross-platform file identifiers, disk usage, path display
+src/debug.rs     Automation test hooks (inactive by default)
 ```
-src/rules.rs     清理规则表：分类、风险、已知路径、排除路径
-src/scanner.rs   并行扫描引擎
-src/delete.rs    带校验的删除
-src/gui.rs       图形界面
-src/cli.rs       命令行入口与无界面扫描
-src/fsutil.rs    跨平台的小工具（文件标识、占用空间、路径展示）
-src/debug.rs     自动化测试钩子（默认不生效）
-```
 
-自动化测试钩子只在设置了环境变量时生效，用于无人值守的界面冒烟测试：
-`CLEAR_DEV_DISK_AUTOMATION`（`scan` / `scan-safe` / `scan-confirm` / `scan-delete`）、
-`CLEAR_DEV_DISK_AUTOMATION_ROOT`（只扫描这个目录，`scan-delete` 必须配合它使用）、
-`CLEAR_DEV_DISK_SCREENSHOT_DIR`（界面状态变化时把窗口截图存成 BMP）。
+Automation hooks are enabled only through environment variables and support unattended GUI smoke tests:
 
-GitHub Actions 会在 Linux、macOS、Windows 上运行测试并构建三平台的发布包。
+- `CLEAR_DEV_DISK_AUTOMATION`: `scan` / `scan-safe` / `scan-confirm` / `scan-delete`.
+- `CLEAR_DEV_DISK_AUTOMATION_ROOT`: restricts automation scanning to this directory; required for `scan-delete`.
+- `CLEAR_DEV_DISK_SCREENSHOT_DIR`: saves window screenshots as BMP files when the GUI state changes.
+
+GitHub Actions runs tests on Linux, macOS, and Windows and builds release archives for all three platforms.
+
+## License
+
+Licensed under the [MIT License](LICENSE). Use, modification, and commercial distribution are permitted, provided the copyright and permission notices are retained. The software is provided “AS IS,” without warranty. See the [disclaimer (Chinese)](DISCLAIMER.md) for file deletion risks.
