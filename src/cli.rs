@@ -265,11 +265,13 @@ mod tests {
                 json: true
             })
         );
-        let parsed = parse(&args(&["--scan", "--root", "/tmp"])).unwrap();
+        // 用系统临时目录，保证在 Windows 上也是绝对路径。
+        let root = std::env::temp_dir();
+        let parsed = parse(&args(&["--scan", "--root", root.to_str().unwrap()])).unwrap();
         let Command::Scan(scan) = parsed else {
             panic!("应当是扫描命令")
         };
-        assert_eq!(scan.roots, vec![PathBuf::from("/tmp")]);
+        assert_eq!(scan.roots, vec![root]);
     }
 
     #[test]
