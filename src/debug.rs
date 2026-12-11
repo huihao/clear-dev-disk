@@ -148,7 +148,7 @@ fn write_bmp(path: &Path, image: &ColorImage) {
     let stride = width * 4;
     for y in (0..height).rev() {
         let row = &raw[y * stride..y * stride + stride];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0]]);
         }
         out.resize(out.len() + (row_bytes - width * 3), 0);

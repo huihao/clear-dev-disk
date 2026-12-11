@@ -93,7 +93,10 @@ fn set_writable(path: &Path, is_dir: bool) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
+// 仅 Windows 走这个分支：这里清除只读位正是目的，不会出现 clippy 提示的
+// “Unix 上把文件变成所有人可写” 的问题。
 #[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
 fn set_writable(path: &Path, _is_dir: bool) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
