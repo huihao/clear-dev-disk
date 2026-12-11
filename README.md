@@ -32,7 +32,7 @@ On macOS, if Gatekeeper blocks the first launch, right-click → Open in Finder,
 
 ### Build from source
 
-Requires Rust 1.95 or later (the minimum required by egui 0.38).
+Requires Rust 1.95 or later. With rustup, the repository selects Rust 1.95.0 automatically. Windows source builds using the default MSVC toolchain also require the Desktop development with C++ workload in Visual Studio Build Tools, including the Windows SDK.
 
 ```bash
 cargo run --release           # Open the GUI

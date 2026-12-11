@@ -1187,7 +1187,19 @@ fn wgpu_options() -> eframe::WgpuConfiguration {
     options
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn wgpu_options() -> eframe::WgpuConfiguration {
+    use eframe::egui_wgpu::WgpuSetup;
+    use eframe::wgpu::Backends;
+
+    let mut options = eframe::WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(create_new) = &mut options.wgpu_setup {
+        create_new.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::DX12);
+    }
+    options
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn wgpu_options() -> eframe::WgpuConfiguration {
     eframe::WgpuConfiguration::default()
 }

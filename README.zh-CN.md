@@ -32,7 +32,7 @@ macOS 首次打开若提示「无法验证开发者」，在 Finder 里右键 �
 
 ### 从源码构建
 
-需要 Rust 1.95 或更新版本（egui 0.38 的最低要求）。
+需要 Rust 1.95 或更新版本。使用 rustup 时，仓库会自动选择 Rust 1.95.0。Windows 使用默认的 MSVC 工具链构建前，需要安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载（含 Windows SDK）。
 
 ```bash
 cargo run --release            # 打开图形界面
