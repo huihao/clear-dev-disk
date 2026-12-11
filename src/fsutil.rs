@@ -146,6 +146,24 @@ pub fn home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+/// 在系统文件管理器中打开一个路径（通常是目录）。
+///
+/// 各平台用系统自带命令，找不到命令时返回错误。
+pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let command = "open";
+    #[cfg(target_os = "windows")]
+    let command = "explorer";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let command = "xdg-open";
+
+    std::process::Command::new(command)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{command}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

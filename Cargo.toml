@@ -12,8 +12,10 @@ dirs = "7"
 eframe = "0.38"
 egui = "0.38"
 rayon = "1.12"
+trash = { version = "5", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
 
 [dev-dependencies]
+serial_test = { version = "3", default-features = false }
 tempfile = "3"
 
 [profile.release]
