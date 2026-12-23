@@ -1,6 +1,6 @@
 [package]
 name = "clear-dev-disk"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 description = "跨平台开发者磁盘清理工具：扫描本地缓存、依赖与临时文件，一键释放空间"
@@ -13,6 +13,9 @@ eframe = "0.38"
 egui = "0.38"
 rayon = "1.12"
 trash = { version = "5", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 serial_test = { version = "3", default-features = false }

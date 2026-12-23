@@ -44,6 +44,7 @@ cargo run --release -- --scan # Read-only scan and print results without the GUI
 The GUI currently uses Chinese labels; the corresponding labels are included below.
 
 1. Choose a scan scope: **Home directory (主目录)**, **All disks (整盘)**, or **Custom (自定义)** for one or more directories.
+   On Windows, **All disks** includes volumes mounted in folders. Choose **Specific drives (指定盘符)** to select one or more drive letters from the dropdown.
    Known global cache locations, such as `~/.cargo/registry`, `~/Library/Caches`, and system temporary directories, are always scanned as well.
 2. Click **Start scan (开始扫描)**. The left panel shows category totals; the results list shows names, paths, categories, risk levels, file counts, and disk usage.
 3. Select items to clean. Filter by category or path, or use **Select all safe items (全选安全项)** / **Select all listed items (全选当前列表)**.

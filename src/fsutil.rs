@@ -56,9 +56,111 @@ pub fn is_mount_point(path: &Path, meta: &fs::Metadata) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn is_mount_point(_path: &Path, _meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(windows)]
+pub fn is_mount_point(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeNameForVolumeMountPointW, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    let mut mount_path = windows_path_wide(path);
+    if mount_path.last() != Some(&(b'\\' as u16)) {
+        mount_path.push(b'\\' as u16);
+    }
+    mount_path.push(0);
+    let mut volume = [0; 50];
+    unsafe { GetVolumeNameForVolumeMountPointW(mount_path.as_ptr(), volume.as_mut_ptr(), 50) != 0 }
+}
+
+#[cfg(windows)]
+fn windows_path_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str().encode_wide().collect()
+}
+
+#[cfg(windows)]
+pub fn windows_volume_root(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let mut path = windows_path_wide(path);
+    path.push(0);
+    let mut mount = vec![0; path.len() + 1];
+    let success =
+        unsafe { GetVolumePathNameW(path.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) };
+    if success == 0 {
+        return None;
+    }
+    let end = mount.iter().position(|unit| *unit == 0)?;
+    Some(PathBuf::from(OsString::from_wide(&mount[..end])))
+}
+
+#[cfg(windows)]
+pub fn windows_folder_volumes() -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
+    };
+
+    let mut roots = Vec::new();
+    let mut volume = [0; 50];
+    let handle = unsafe { FindFirstVolumeW(volume.as_mut_ptr(), volume.len() as u32) };
+    if handle == INVALID_HANDLE_VALUE {
+        return roots;
+    }
+    loop {
+        let mut paths = vec![0; 256];
+        let mut required = 0;
+        let mut success = unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                volume.as_ptr(),
+                paths.as_mut_ptr(),
+                paths.len() as u32,
+                &mut required,
+            )
+        };
+        if success == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA {
+            paths.resize(required as usize, 0);
+            success = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    volume.as_ptr(),
+                    paths.as_mut_ptr(),
+                    paths.len() as u32,
+                    &mut required,
+                )
+            };
+        }
+        if success != 0 {
+            let mounts: Vec<PathBuf> = paths
+                .split(|unit| *unit == 0)
+                .take_while(|mount| !mount.is_empty())
+                .map(|mount| PathBuf::from(OsString::from_wide(mount)))
+                .collect();
+            if !mounts.iter().any(|mount| mount.parent().is_none()) {
+                if let Some(mount) = mounts.iter().find(|mount| mount.is_dir()) {
+                    roots.push(mount.components().collect());
+                }
+            }
+        }
+        if unsafe { FindNextVolumeW(handle, volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindVolumeClose(handle) };
+    roots.sort_unstable();
+    roots
 }
 
 /// 递归放开只读权限。
@@ -76,6 +178,13 @@ pub fn make_writable_recursive(root: &Path) {
             }
             let path = entry.path();
             if ft.is_dir() {
+                #[cfg(windows)]
+                if entry
+                    .metadata()
+                    .map_or(true, |meta| is_mount_point(&path, &meta))
+                {
+                    continue;
+                }
                 set_writable(&path, true);
                 stack.push(path);
             } else {
