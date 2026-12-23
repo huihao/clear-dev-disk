@@ -114,6 +114,8 @@ pub fn validate(path: &Path, allowed: &HashSet<PathBuf>, rules: &RuleSet) -> Res
             return Err("是主目录或其上级目录，拒绝删除".into());
         }
     }
+    // 不能删掉包含已知缓存目录的父目录。例外：那个已知路径本身也是本次扫描的候选
+    // （父子同时被勾选时，删掉父目录就等于一起删掉它），缓存根与临时根永远不在此列。
     let protected = rules
         .known()
         .iter()
@@ -122,14 +124,15 @@ pub fn validate(path: &Path, allowed: &HashSet<PathBuf>, rules: &RuleSet) -> Res
         .chain(rules.temp_roots.iter());
     if protected
         .into_iter()
-        .any(|root| root != path && root.starts_with(path))
+        .any(|root| root != path && root.starts_with(path) && !allowed.contains(root))
     {
         return Err("包含已知的缓存目录，拒绝删除".into());
     }
-    if rules.reclassify(path).is_none() {
-        return Err("未通过规则复核（内容可能已变化）".into());
+    match rules.reclassify(path) {
+        Some(rule) if !rule.risk.selectable() => Err("仅统计项（会话历史），不提供删除".into()),
+        Some(_) => Ok(()),
+        None => Err("未通过规则复核（内容可能已变化）".into()),
     }
-    Ok(())
 }
 
 /// 把单个路径移到系统回收站。

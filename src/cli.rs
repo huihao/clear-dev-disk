@@ -160,23 +160,32 @@ fn to_text(result: &ScanResult) -> String {
     }
 
     let _ = writeln!(out, "\n明细：");
-    for c in &result.candidates {
+    for (i, c) in result.candidates.iter().enumerate() {
+        // 子目录挂在父目录下面：缩进 + 「└」前缀
+        let depth = result.depth(i);
+        let prefix = if depth == 0 {
+            String::new()
+        } else {
+            format!("{}└ ", "  ".repeat(depth))
+        };
         let _ = writeln!(
             out,
-            "  {:>10}  {:<4}  {:<12}  {}",
+            "  {:>10}  {:<4}  {:<12}  {}{}",
             format_size(c.size),
             c.rule.risk.name(),
             c.rule.category.name(),
+            prefix,
             display_path(&c.path)
         );
     }
 
     let _ = writeln!(
         out,
-        "\n共 {} 项，{}（其中安全项 {}）。扫描 {} 个目录，用时 {:.1} 秒，{} 个位置无权限访问。",
+        "\n共 {} 项，{}（其中安全项 {}，仅统计 {}）。扫描 {} 个目录，用时 {:.1} 秒，{} 个位置无权限访问。",
         result.candidates.len(),
         format_size(result.total_size()),
         format_size(result.safe_size()),
+        format_size(result.review_size()),
         result.scanned_dirs,
         result.elapsed.as_secs_f64(),
         result.errors
@@ -212,14 +221,22 @@ fn to_json(result: &ScanResult) -> String {
     let items: Vec<String> = result
         .candidates
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
+            let parent = result.parent_index[i]
+                .map(|p| json_escape(&result.candidates[p].path.to_string_lossy()))
+                .map(|p| format!("\"{p}\""))
+                .unwrap_or_else(|| "null".to_string());
             format!(
-                "{{\"path\":\"{}\",\"category\":\"{}\",\"risk\":\"{}\",\"size\":{},\"files\":{},\"desc\":\"{}\"}}",
+                "{{\"path\":\"{}\",\"parent\":{},\"depth\":{},\"category\":\"{}\",\"risk\":\"{}\",\"size\":{},\"files\":{},\"desc\":\"{}\"}}",
                 json_escape(&c.path.to_string_lossy()),
+                parent,
+                result.depth(i),
                 json_escape(c.rule.category.name()),
                 match c.rule.risk {
                     Risk::Safe => "safe",
                     Risk::Caution => "caution",
+                    Risk::Review => "review",
                 },
                 c.size,
                 c.files,
@@ -228,11 +245,12 @@ fn to_json(result: &ScanResult) -> String {
         })
         .collect();
     format!(
-        "{{\"roots\":[{}],\"candidates\":[{}],\"total_size\":{},\"safe_size\":{},\"scanned_dirs\":{},\"scanned_entries\":{},\"errors\":{},\"elapsed_secs\":{:.3},\"cancelled\":{}}}",
+        "{{\"roots\":[{}],\"candidates\":[{}],\"total_size\":{},\"safe_size\":{},\"review_size\":{},\"scanned_dirs\":{},\"scanned_entries\":{},\"errors\":{},\"elapsed_secs\":{:.3},\"cancelled\":{}}}",
         roots.join(","),
         items.join(","),
         result.total_size(),
         result.safe_size(),
+        result.review_size(),
         result.scanned_dirs,
         result.scanned_entries,
         result.errors,

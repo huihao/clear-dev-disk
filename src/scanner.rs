@@ -8,7 +8,7 @@
 //!   同时也杜绝了环；
 //! * 永远不跟随符号链接，不进入 [`rules`] 里列出的排除路径。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -45,6 +45,14 @@ pub struct Candidate {
 pub struct ScanResult {
     /// 按占用空间从大到小排序。
     pub candidates: Vec<Candidate>,
+    /// 与 `candidates` 同序：`Some(j)` 表示 `candidates[j]` 是它的最近祖先候选。
+    ///
+    /// 父子同时成为候选是可能的：已知缓存路径落在通用缓存根的子目录里
+    /// （`~/Library/Caches/Codex/Default` 之于 `~/Library/Caches/Codex`），
+    /// 或者用户把扫描范围选在了某个候选内部。
+    pub parent_index: Vec<Option<usize>>,
+    /// 与 `candidates` 同序：每个候选的直接子候选下标。
+    pub children_index: Vec<Vec<usize>>,
     /// 用户选定的扫描范围。
     pub scope_roots: Vec<PathBuf>,
     /// 实际扫描的全部根目录：扫描范围 + 已知缓存目录 + 缓存根 + 临时目录。
@@ -58,17 +66,90 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
+    /// 候选的层级：0 表示顶层，父目录也是候选时递增。
+    pub fn depth(&self, index: usize) -> usize {
+        let mut depth = 0;
+        let mut current = self.parent_index.get(index).copied().flatten();
+        while let Some(parent) = current {
+            depth += 1;
+            current = self.parent_index.get(parent).copied().flatten();
+        }
+        depth
+    }
+
+    /// `index` 的全部后代候选下标（不含自身），按层级从浅到深。
+    pub fn descendants(&self, index: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut stack: Vec<usize> = self
+            .children_index
+            .get(index)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .collect();
+        while let Some(current) = stack.pop() {
+            out.push(current);
+            if let Some(children) = self.children_index.get(current) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        out
+    }
+
+    /// 顶层候选下标（没有祖先候选的那些）。
+    pub fn top_level(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.candidates.len()).filter(|i| self.parent_index[*i].is_none())
+    }
+
+    /// 占用空间合计。父子同时是候选时只算父目录，避免重复统计。
     pub fn total_size(&self) -> u64 {
-        self.candidates.iter().map(|c| c.size).sum()
+        self.top_level().map(|i| self.candidates[i].size).sum()
     }
 
     pub fn safe_size(&self) -> u64 {
-        self.candidates
-            .iter()
+        self.top_level()
+            .map(|i| &self.candidates[i])
             .filter(|c| c.rule.risk == rules::Risk::Safe)
             .map(|c| c.size)
             .sum()
     }
+
+    /// 「仅统计」条目（会话历史等）占用的空间：会显示，但不能清理。
+    pub fn review_size(&self) -> u64 {
+        self.top_level()
+            .map(|i| &self.candidates[i])
+            .filter(|c| c.rule.risk == rules::Risk::Review)
+            .map(|c| c.size)
+            .sum()
+    }
+}
+
+/// 计算每个候选的最近祖先候选下标，以及每个候选的直接子候选。
+fn link_parents(candidates: &[Candidate]) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
+    let index: HashMap<String, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (rules::path_key(&c.path), i))
+        .collect();
+    let parents: Vec<Option<usize>> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            c.path
+                .ancestors()
+                .skip(1)
+                .find_map(|ancestor| index.get(&rules::path_key(ancestor)).copied())
+                .filter(|parent| *parent != i)
+        })
+        .collect();
+    let mut children = vec![Vec::new(); candidates.len()];
+    for (i, parent) in parents.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[*parent].push(i);
+        }
+    }
+    (parents, children)
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +260,10 @@ fn process_dir(ctx: &Ctx, dir: &Path, kind: DirKind, depth: usize) -> DirOutput 
             if rules::is_excluded_name(&name) {
                 continue;
             }
+            // AI 编程助手的凭据、配置、扩展与会话历史：既不清理，也不深入
+            if ctx.rules.is_protected_path(&path) {
+                continue;
+            }
             if depth < ctx.max_excluded_depth && ctx.rules.is_excluded_path(&path) {
                 continue;
             }
@@ -204,14 +289,20 @@ fn process_dir(ctx: &Ctx, dir: &Path, kind: DirKind, depth: usize) -> DirOutput 
                 None => out.next.push((path, child_kind, depth + 1)),
             }
         } else if ft.is_file() {
+            if ctx.rules.is_protected_path(&path) {
+                continue;
+            }
             // 普通目录里先按文件名判断，避免对每个文件都做 lstat
             let rule = if kind == DirKind::TempRoot {
                 entry
                     .metadata()
                     .ok()
-                    .and_then(|meta| ctx.rules.classify_file(kind, &name, &meta))
+                    .and_then(|meta| ctx.rules.classify_file(kind, &name, &meta, &path))
             } else {
-                rules::match_file(&name)
+                // 会话历史（仅统计）优先，其次才是按文件名的缓存规则
+                ctx.rules
+                    .history_rule(&path)
+                    .or_else(|| rules::match_file(&name))
             };
             let Some(rule) = rule else { continue };
             let Ok(meta) = entry.metadata() else {
@@ -337,6 +428,9 @@ pub fn scan_with_rules(
         if !meta.is_dir() {
             return;
         }
+        if rules.is_protected_path(path) {
+            return;
+        }
         if let Some(id) = fsutil::file_id(&meta) {
             if !ctx.mark_seen(id) {
                 return;
@@ -398,9 +492,12 @@ pub fn scan_with_rules(
     }
 
     candidates.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    let (parent_index, children_index) = link_parents(&candidates);
 
     ScanResult {
         candidates,
+        parent_index,
+        children_index,
         scope_roots: opts.roots.clone(),
         roots,
         scanned_dirs: progress.dirs.load(Ordering::Relaxed),

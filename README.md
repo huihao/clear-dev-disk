@@ -69,17 +69,70 @@ The GUI currently uses Chinese labels; the corresponding labels are included bel
 | Browser automation | Playwright, Puppeteer, Cypress, Selenium | Caution; requires downloading again |
 | Docker | `~/.docker/buildx` | Safe |
 | AI / models | HuggingFace, PyTorch, Whisper, Ollama models | Caution; requires downloading again |
+| AI coding agents | MCP caches (`~/.npm/_npx`, uv tools), caches, logs and old versions of Codex / Claude Code / OpenCode | Safe for caches; caution for runtimes and old versions |
+| Installers | `*.dmg`, `*.pkg`, `*.msi`, `*.deb`, `*.rpm`, `*.apk`, `*.ipa`, `*.iso`, `*.whl`, `*.nupkg`, `*.vsix`, plus `*.exe` whose name contains setup / install | Caution; user data, review before deleting |
 | Application caches | Each immediate subdirectory of `~/.cache/*` and `~/Library/Caches/*` | Caution |
 | Temporary files | Contents in system temporary directories not modified for at least 24 hours | Caution |
+
+### Nested candidates and cascading selection
+
+A directory and its child can both show up as candidates (for example a known cache path inside a cache-root child:
+`~/Library/Caches/Codex` and `~/Library/Caches/Codex/Default`). In that case:
+
+- the child is **nested under its parent** (indented, with a `└` prefix) and the parent shows “▾ N 项子目录”;
+- **checking a parent also checks all of its descendants**, and unchecking does the same; the header checkbox and
+  “select all visible” follow the same rule;
+- sizes are counted once (the parent already includes its children) and only the parent is deleted;
+- the confirmation dialog reports how many selected items are already covered by a selected parent, and how many
+  unselected children will be deleted along with it.
+
+The CLI output is indented the same way, and `--json` adds `parent` and `depth` to every candidate.
 
 The full rules are in [`src/rules.rs`](src/rules.rs). Matching uses known paths, children of cache / temporary roots, and directory-name rules.
 Common names that could match unrelated content (`target`, `build`, `bin`, `obj`, `dist`, `venv`) also require marker-file checks.
 For example, `target` must have a neighboring `Cargo.toml`, and `venv` must contain `pyvenv.cfg`; otherwise the candidate is skipped.
 
+### Installer packages
+
+Installer and image files (`*.dmg`, `*.pkg`, `*.msi`, `*.deb`, `*.rpm`, `*.apk`, `*.ipa`, `*.iso`, `*.whl`, `*.nupkg`,
+`*.vsix`, …) are found anywhere in the scan scope under the “Installers” category. They are always **Caution** and unselected
+by default: they are user data that is usually only needed once, so only you can decide whether to delete them.
+
+Extensions that are deliberately left out:
+
+- `*.exe`: too broad — it would flag ordinary compiled binaries. Only executables whose name contains `setup` / `install` match.
+- `*.snap`: collides with Jest snapshot files.
+- `*.xpi` / `*.crx`: inside a browser profile these are **installed** extensions; deleting them breaks the browser.
+
+Installer caches and receipts (`%LOCALAPPDATA%\Package Cache`, `C:\Windows\Installer`, `/Library/Receipts`,
+`/private/var/db/receipts`, `~/Library/Developer/DeveloperDiskImages`) are never scanned: uninstall, repair and debugging need them.
+
+### Session history of AI coding agents
+
+Session history of Claude Code, Codex, OpenCode, Kimi and friends (`~/.codex/sessions`, `~/.local/share/opencode/opencode.db`,
+`~/.claude/projects`, `~/.kimi/sessions`, …) is listed with its size under the **Review** risk: greyed out, checkbox disabled,
+never picked up by “select all visible”, and refused again by the delete validation. Clean it with the tool's own command
+(`claude purge`, Codex session management, and so on).
+
+### Protected names inside AI coding agent folders
+
+Claude Code, Codex, Gemini CLI, OpenCode and Cursor keep credentials, settings, memory, extensions and session history in the same
+folders as their caches (`~/.codex` holds `auth.json`, `config.toml`, `sessions/` and `tmp/` side by side). Inside those home folders
+(`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.local/share/opencode`, …) the following names are **never** listed as candidates
+and are never traversed, at any depth:
+
+- Credentials: `auth.json`, `.credentials.json`, `oauth_creds.json`, `credentials`, `token` …
+- Settings and instructions: `config.toml`, `settings.json`, `mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` …
+- Memory, extensions and skills: `memory`, `plugins`, `skills`, `extensions` …
+
+So `node_modules` inside `~/.claude/plugins/foo/` is not deleted either. The full list is `AGENT_PROTECTED_NAMES` in
+`src/rules.rs`; session history lives in `AGENT_HISTORY_DIR_NAMES` and `AGENT_HISTORY_FILE_PATTERNS`.
+
 ### Risk levels
 
 - **Safe (安全)**: Rules identify a cache that can usually be regenerated. This does not guarantee that it contains no important data. “Select all safe items” selects these entries, but you should still review them before deleting.
 - **Caution (谨慎)**: May require downloading or rebuilding, or may be in use by a program. Unselected by default; review each item.
+- **Review (仅统计)**: Session history and anything else that cannot be restored. Shown with its size, greyed out, never selectable, and rejected by the delete validation.
 
 ## Safety measures
 

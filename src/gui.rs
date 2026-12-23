@@ -30,6 +30,8 @@ const COL_SIZE: f32 = 92.0;
 const COLOR_SAFE: Color32 = Color32::from_rgb(0x6F, 0xC2, 0x76);
 const COLOR_CAUTION: Color32 = Color32::from_rgb(0xE6, 0xA2, 0x3E);
 const COLOR_DANGER: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);
+/// 「仅统计」条目（会话历史）的灰显颜色。
+const COLOR_REVIEW: Color32 = Color32::from_rgb(0x8A, 0x8F, 0x98);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -70,6 +72,12 @@ struct Confirm {
     items: Vec<usize>,
     need_ack: bool,
     acknowledged: bool,
+    /// 实际会释放的空间（父子同时勾选时只算父目录）。
+    total: u64,
+    /// 已勾选、但已经包含在某个已选父目录里的项数。
+    nested_selected: usize,
+    /// 没有勾选、但位于已选目录内部，删除父目录时会一并删除的项数。
+    nested_unselected: usize,
 }
 
 #[derive(Default)]
@@ -345,37 +353,85 @@ impl App {
         };
         let query = self.search.trim().to_lowercase();
         let filter = self.category_filter;
-        let mut visible: Vec<usize> = result
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                filter.is_none_or(|cat| c.rule.category == cat)
-                    && (query.is_empty()
-                        || c.path.to_string_lossy().to_lowercase().contains(&query))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        match self.sort() {
-            Sort::Size => {
-                visible.sort_by(|a, b| result.candidates[*b].size.cmp(&result.candidates[*a].size))
-            }
-            Sort::Path => {
-                visible.sort_by(|a, b| result.candidates[*a].path.cmp(&result.candidates[*b].path))
+        let matches = |i: usize| {
+            let c = &result.candidates[i];
+            filter.is_none_or(|cat| c.rule.category == cat)
+                && (query.is_empty() || c.path.to_string_lossy().to_lowercase().contains(&query))
+        };
+
+        // 树形顺序：顶层按当前排序方式排列，每个父目录后面紧跟它的子孙。
+        // 被筛选掉的父目录不会把子目录一起藏起来——子目录仍然显示，并保留缩进层级。
+        let order = |a: &usize, b: &usize| match self.sort() {
+            Sort::Size => result.candidates[*b]
+                .size
+                .cmp(&result.candidates[*a].size)
+                .then_with(|| result.candidates[*a].path.cmp(&result.candidates[*b].path)),
+            Sort::Path => result.candidates[*a].path.cmp(&result.candidates[*b].path),
+        };
+
+        let mut roots: Vec<usize> = result.top_level().collect();
+        roots.sort_by(order);
+        let mut visible = Vec::with_capacity(result.candidates.len());
+        for root in roots {
+            let mut stack = vec![root];
+            while let Some(index) = stack.pop() {
+                if matches(index) {
+                    visible.push(index);
+                }
+                let mut children = result.children_index[index].clone();
+                children.sort_by(order);
+                stack.extend(children.into_iter().rev());
             }
         }
         self.visible = visible;
     }
 
+    /// 勾选 / 取消一个候选：父目录连带它的全部子孙一起处理。
+    fn set_selected(&mut self, index: usize, checked: bool) {
+        let Some(result) = &self.result else { return };
+        let mut affected = vec![index];
+        affected.extend(result.descendants(index));
+        for i in affected {
+            let Some(c) = result.candidates.get(i) else {
+                continue;
+            };
+            // 「仅统计」条目永远不进入选择集
+            if !c.rule.risk.selectable() {
+                self.selected.remove(&c.path);
+                continue;
+            }
+            if checked {
+                self.selected.insert(c.path.clone());
+            } else {
+                self.selected.remove(&c.path);
+            }
+        }
+    }
+
+    /// 已选项目：`(勾选行数, 实际会释放的空间)`。
+    /// 父子同时被勾选时，子目录已经包含在父目录里，空间只算一次。
     fn selection_stats(&self) -> (usize, u64) {
         let Some(result) = &self.result else {
             return (0, 0);
         };
-        result
-            .candidates
-            .iter()
-            .filter(|c| self.selected.contains(&c.path))
-            .fold((0, 0), |(count, size), c| (count + 1, size + c.size))
+        let mut count = 0;
+        let mut size = 0;
+        for (i, c) in result.candidates.iter().enumerate() {
+            if !self.selected.contains(&c.path) {
+                continue;
+            }
+            count += 1;
+            let covered_by_parent = result
+                .parent_index
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|parent| self.selected.contains(&result.candidates[parent].path));
+            if !covered_by_parent {
+                size += c.size;
+            }
+        }
+        (count, size)
     }
 
     fn open_confirm(&mut self) {
@@ -384,26 +440,47 @@ impl App {
             .candidates
             .iter()
             .enumerate()
-            .filter(|(_, c)| self.selected.contains(&c.path))
+            .filter(|(_, c)| self.selected.contains(&c.path) && c.rule.risk.selectable())
             .map(|(i, _)| i)
             .collect();
         let need_ack = items
             .iter()
             .any(|i| result.candidates[*i].rule.risk == Risk::Caution);
+
+        // 父目录被勾选时，它内部的子候选无论勾没勾都会被一起删掉
+        let mut total = 0;
+        let mut nested_selected = 0;
+        let mut nested_unselected = 0;
+        for (i, c) in result.candidates.iter().enumerate() {
+            let inside_selected_parent = result
+                .parent_index
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|parent| self.selected.contains(&result.candidates[parent].path));
+            let selected = self.selected.contains(&c.path);
+            match (selected, inside_selected_parent) {
+                (true, false) => total += c.size,
+                (true, true) => nested_selected += 1,
+                (false, true) => nested_unselected += 1,
+                (false, false) => {}
+            }
+        }
+
         self.confirm = Some(Confirm {
             items,
             need_ack,
             acknowledged: false,
+            total,
+            nested_selected,
+            nested_unselected,
         });
     }
 
     fn select_visible(&mut self) {
-        if let Some(result) = &self.result {
-            for i in &self.visible {
-                if let Some(c) = result.candidates.get(*i) {
-                    self.selected.insert(c.path.clone());
-                }
-            }
+        let visible = self.visible.clone();
+        for i in visible {
+            self.set_selected(i, true);
         }
     }
 
@@ -439,6 +516,8 @@ fn category_color(category: Category) -> Color32 {
         Category::Browser => Color32::from_rgb(0xE0, 0xC0, 0x5F),
         Category::Docker => Color32::from_rgb(0x5F, 0xA8, 0xE0),
         Category::Ai => Color32::from_rgb(0xE0, 0x6F, 0x9F),
+        Category::AiAgent => Color32::from_rgb(0x7F, 0xD0, 0xB0),
+        Category::Installer => Color32::from_rgb(0xE0, 0xA8, 0x7F),
         Category::AppCache => Color32::from_rgb(0x9A, 0xA5, 0xB0),
         Category::Temp => Color32::from_rgb(0xC8, 0xA0, 0x7F),
         Category::Logs => Color32::from_rgb(0xA8, 0xA8, 0xA8),
@@ -451,6 +530,7 @@ fn risk_color(risk: Risk) -> Color32 {
     match risk {
         Risk::Safe => COLOR_SAFE,
         Risk::Caution => COLOR_CAUTION,
+        Risk::Review => COLOR_REVIEW,
     }
 }
 
@@ -482,27 +562,45 @@ fn path_column_width(available: f32, spacing: f32) -> f32 {
         .max(160.0)
 }
 
+/// 每一级缩进的宽度。
+const INDENT: f32 = 18.0;
+
+/// 画一行需要的层级与勾选状态。
+struct RowState {
+    /// 层级：0 表示顶层。
+    depth: usize,
+    /// 直接子候选数量。
+    child_count: usize,
+    checked: bool,
+}
+
 fn draw_row(
     ui: &mut egui::Ui,
     candidate: &Candidate,
-    selected: &mut HashSet<PathBuf>,
+    state: RowState,
+    on_toggle: &mut dyn FnMut(bool),
     path_width: f32,
     path_details: &mut Option<PathBuf>,
 ) {
+    let RowState {
+        depth,
+        child_count,
+        checked,
+    } = state;
     ui.horizontal(|ui| {
-        let mut checked = selected.contains(&candidate.path);
-        if ui
-            .add_sized(
-                [COL_CHECK, ROW_HEIGHT],
-                egui::Checkbox::new(&mut checked, ""),
-            )
-            .changed()
-        {
-            if checked {
-                selected.insert(candidate.path.clone());
-            } else {
-                selected.remove(&candidate.path);
-            }
+        // 「仅统计」条目（会话历史）不可勾选：灰显，删除校验还会再拒一次
+        let selectable = candidate.rule.risk.selectable();
+        let mut state = checked;
+        let response = ui
+            .add_enabled_ui(selectable, |ui| {
+                ui.add_sized([COL_CHECK, ROW_HEIGHT], egui::Checkbox::new(&mut state, ""))
+            })
+            .inner;
+        if !selectable {
+            response.on_hover_text("仅统计：会话历史删除后无法恢复，本工具不提供清理");
+        } else if response.changed() {
+            // 勾选 / 取消父目录会连带它的全部子孙
+            on_toggle(state);
         }
 
         let name = candidate
@@ -511,32 +609,68 @@ fn draw_row(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| display_path(&candidate.path));
         let full_path = candidate.path.to_string_lossy().into_owned();
+        // 子目录挂在父目录下面：缩进 + 「└」前缀
+        let indent = depth as f32 * INDENT;
+        let prefix = if depth > 0 { "└ " } else { "" };
+        let label = if child_count > 0 {
+            format!("{prefix}{name}  ▾ {child_count} 项子目录")
+        } else {
+            format!("{prefix}{name}")
+        };
 
         // Keep virtualized rows compact; clicking the path opens a wrapped full view.
         let name_cell = ui.vertical(|ui| {
-            cell(
-                ui,
-                path_width,
-                18.0,
-                RichText::new(name).strong(),
-                Align::Min,
-            );
-            let response = fixed_cell(
-                ui,
-                path_width,
-                22.0,
-                egui::Label::new(RichText::new(&full_path).monospace().size(14.0))
+            ui.horizontal(|ui| {
+                if indent > 0.0 {
+                    ui.add_space(indent);
+                }
+                cell(
+                    ui,
+                    (path_width - indent).max(60.0),
+                    18.0,
+                    if selectable {
+                        RichText::new(label).strong()
+                    } else {
+                        RichText::new(label).strong().color(COLOR_REVIEW)
+                    },
+                    Align::Min,
+                );
+            });
+            ui.horizontal(|ui| {
+                if indent > 0.0 {
+                    ui.add_space(indent);
+                }
+                let response = fixed_cell(
+                    ui,
+                    (path_width - indent).max(60.0),
+                    22.0,
+                    egui::Label::new(if selectable {
+                        RichText::new(&full_path).monospace().size(14.0)
+                    } else {
+                        RichText::new(&full_path)
+                            .monospace()
+                            .size(14.0)
+                            .color(COLOR_REVIEW)
+                    })
                     .truncate()
                     .sense(Sense::click()),
-            );
-            if response.clicked() {
-                *path_details = Some(candidate.path.clone());
-            }
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                );
+                if response.clicked() {
+                    *path_details = Some(candidate.path.clone());
+                }
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            });
         });
         name_cell.response.on_hover_text(format!(
-            "{}\n点击路径查看完整内容并复制\n{}（{} 个文件）",
-            full_path, candidate.rule.desc, candidate.files
+            "{}\n点击路径查看完整内容并复制\n{}（{} 个文件）{}",
+            full_path,
+            candidate.rule.desc,
+            candidate.files,
+            if child_count > 0 {
+                format!("\n勾选本项会连带勾选它的 {child_count} 项子目录")
+            } else {
+                String::new()
+            }
         ));
 
         cell(
@@ -754,10 +888,13 @@ impl App {
         };
 
         let mut totals: HashMap<Category, (usize, u64)> = HashMap::new();
-        for c in &result.candidates {
+        for (i, c) in result.candidates.iter().enumerate() {
             let entry = totals.entry(c.rule.category).or_default();
             entry.0 += 1;
-            entry.1 += c.size;
+            // 父子同时是候选时只算父目录，避免分类汇总重复统计
+            if result.parent_index[i].is_none() {
+                entry.1 += c.size;
+            }
         }
         let mut cats: Vec<(Category, usize, u64)> = totals
             .into_iter()
@@ -824,6 +961,11 @@ impl App {
                 .small()
                 .color(COLOR_CAUTION),
         );
+        ui.label(
+            RichText::new("仅统计：会话历史，不可清理")
+                .small()
+                .color(COLOR_REVIEW),
+        );
     }
 
     fn table_panel(&mut self, ui: &mut egui::Ui) {
@@ -874,21 +1016,24 @@ impl App {
                 .result
                 .as_ref()
                 .map_or(&[][..], |r| r.candidates.as_slice());
-            let mut all = !self.visible.is_empty()
-                && self
-                    .visible
+            // 只要还有可勾选的行没选，就显示为未全选
+            let selectable_visible: Vec<usize> = self
+                .visible
+                .iter()
+                .copied()
+                .filter(|i| candidates[*i].rule.risk.selectable())
+                .collect();
+            let mut all = !selectable_visible.is_empty()
+                && selectable_visible
                     .iter()
                     .all(|i| self.selected.contains(&candidates[*i].path));
             if ui
                 .add_sized([COL_CHECK, 22.0], egui::Checkbox::new(&mut all, ""))
                 .changed()
             {
-                for i in &self.visible {
-                    if all {
-                        self.selected.insert(candidates[*i].path.clone());
-                    } else {
-                        self.selected.remove(&candidates[*i].path);
-                    }
+                let visible = self.visible.clone();
+                for i in visible {
+                    self.set_selected(i, all);
                 }
             }
             if header_cell(
@@ -950,10 +1095,31 @@ impl App {
             .auto_shrink([false, false])
             .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
                 for i in range {
+                    let index = visible[i];
+                    let checked = selected.contains(&candidates[index].path);
+                    // 勾选父目录连带子孙：这里直接按候选下标展开
+                    let descendants = result.descendants(index);
+                    let mut on_toggle = |state: bool| {
+                        for j in std::iter::once(index).chain(descendants.iter().copied()) {
+                            let c = &candidates[j];
+                            if !c.rule.risk.selectable() {
+                                selected.remove(&c.path);
+                            } else if state {
+                                selected.insert(c.path.clone());
+                            } else {
+                                selected.remove(&c.path);
+                            }
+                        }
+                    };
                     draw_row(
                         ui,
-                        &candidates[visible[i]],
-                        selected,
+                        &candidates[index],
+                        RowState {
+                            depth: result.depth(index),
+                            child_count: result.children_index[index].len(),
+                            checked,
+                        },
+                        &mut on_toggle,
                         path_width,
                         path_details,
                     );
@@ -1008,11 +1174,7 @@ impl App {
             return;
         };
         let items = &confirm.items;
-        let total: u64 = items
-            .iter()
-            .filter_map(|i| result.candidates.get(*i))
-            .map(|c| c.size)
-            .sum();
+        let total = confirm.total;
         let caution = items
             .iter()
             .filter_map(|i| result.candidates.get(*i))
@@ -1028,6 +1190,25 @@ impl App {
                 items.len(),
                 format_size(total)
             ));
+            if confirm.nested_selected > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "其中 {} 项已经包含在所选父目录里，空间只算一次。",
+                        confirm.nested_selected
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+            if confirm.nested_unselected > 0 {
+                ui.colored_label(
+                    COLOR_CAUTION,
+                    format!(
+                        "另有 {} 项子目录没有勾选，但位于所选目录内部，删除父目录时会一并删除。",
+                        confirm.nested_unselected
+                    ),
+                );
+            }
             ui.label(
                 RichText::new("移到回收站可恢复；直接删除为永久删除，无法恢复。")
                     .small()

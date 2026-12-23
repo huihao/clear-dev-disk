@@ -67,17 +67,68 @@ cargo run --release -- --scan  # 不开界面，只读扫描并打印结果
 | 浏览器自动化 | Playwright、Puppeteer、Cypress、Selenium | 谨慎（需重新下载） |
 | Docker | `~/.docker/buildx` | 安全 |
 | AI / 模型 | HuggingFace、PyTorch、Whisper、Ollama 模型 | 谨慎（需重新下载） |
+| AI 编程助手 | MCP 缓存（`~/.npm/_npx`、uv tool）、Codex / Claude Code / OpenCode 的缓存、日志与旧版本 | 缓存安全；运行时与旧版本谨慎 |
+| 安装包 | `*.dmg`、`*.pkg`、`*.msi`、`*.deb`、`*.rpm`、`*.apk`、`*.ipa`、`*.iso`、`*.whl`、`*.nupkg`、`*.vsix`，以及名字带 setup / install 的 `*.exe` | 谨慎（属于用户数据，需自己确认） |
 | 应用缓存 | `~/.cache/*`、`~/Library/Caches/*` 下的每个一级目录 | 谨慎 |
 | 临时文件 | 系统临时目录里 24 小时以上没有改动的内容 | 谨慎 |
+
+### 父子嵌套与连带勾选
+
+父目录和它的子目录可能同时出现在结果里（例如已知缓存路径落在通用缓存根的子目录中：
+`~/Library/Caches/Codex` 与 `~/Library/Caches/Codex/Default`）。这时：
+
+- 子目录会**挂在父目录下面**显示（缩进 + `└` 前缀），父目录名称后标注「▾ N 项子目录」；
+- **勾选父目录会连带勾选它的全部子孙**，取消勾选同理；表头全选与「全选当前列表」也遵循同一规则；
+- 合计空间只算一次（父目录的体积已经包含子目录），删除时也只删父目录；
+- 确认对话框会提示「其中 N 项已经包含在所选父目录里」以及「另有 N 项子目录没有勾选，但会一并删除」。
+
+命令行输出同样带缩进，`--json` 里每个候选多了 `parent` 与 `depth` 两个字段。
 
 完整规则在 [`src/rules.rs`](src/rules.rs)，按「已知路径 → 缓存根 / 临时根的子项 → 目录名规则」三类匹配。
 容易误伤的通用名字（`target`、`build`、`bin`、`obj`、`dist`、`venv`）必须同时满足标记文件校验，例如
 `target` 旁边必须有 `Cargo.toml`，`venv` 里必须有 `pyvenv.cfg`，否则宁可漏掉也不误删。
 
+### 安装包
+
+各类安装包 / 镜像文件（`*.dmg`、`*.pkg`、`*.msi`、`*.deb`、`*.rpm`、`*.apk`、`*.ipa`、`*.iso`、`*.whl`、
+`*.nupkg`、`*.vsix` 等）会在整个扫描范围内被找出来，统一归到「安装包」分类，标为**谨慎**、默认不勾选——
+它们是下载来的用户数据，装过一次后通常不会再用，但删不删只能由你决定。
+
+刻意不收录的扩展名：
+
+- `*.exe`：太宽，会误伤项目里编译出来的普通二进制；只匹配名字里带 `setup` / `install` 的安装程序。
+- `*.snap`：与 Jest 快照文件撞名。
+- `*.xpi` / `*.crx`：浏览器 profile 里的是**已安装**的扩展，删掉会破坏浏览器。
+
+安装器缓存与收据（`%LOCALAPPDATA%\Package Cache`、`C:\Windows\Installer`、`/Library/Receipts`、
+`/private/var/db/receipts`、`~/Library/Developer/DeveloperDiskImages`）不参与扫描：卸载、修复与调试还要用。
+
+### AI 编程助手的会话历史
+
+Claude Code、Codex、OpenCode、Kimi 等工具的会话历史（`~/.codex/sessions`、`~/.local/share/opencode/opencode.db`、
+`~/.claude/projects`、`~/.kimi/sessions` 等）会被列出来统计体积，风险等级是**仅统计**：界面里灰显、复选框禁用，
+「全选当前列表」不会选中它们，删除前的校验也会再拒一次。想清理请用工具自带的命令
+（例如 `claude purge`、`ollama rm`、Codex 里的会话管理）。
+
+### AI 编程助手的保护名单
+
+Claude Code、Codex、Gemini CLI、OpenCode、Cursor 等工具把凭据、配置、记忆、扩展和会话历史与缓存放在同一个目录里
+（例如 `~/.codex` 同时有 `auth.json`、`config.toml`、`sessions/` 和 `tmp/`）。因此这些家目录（`~/.claude`、`~/.codex`、
+`~/.gemini`、`~/.cursor`、`~/.local/share/opencode` 等）之下，下列名字在任意层级都**不会**被列出、也不会被遍历：
+
+- 凭据：`auth.json`、`.credentials.json`、`oauth_creds.json`、`credentials`、`token` …
+- 配置与指令：`config.toml`、`settings.json`、`mcp.json`、`CLAUDE.md`、`AGENTS.md`、`GEMINI.md` …
+- 记忆、扩展与技能：`memory`、`plugins`、`skills`、`extensions` …
+
+也就是说 `~/.claude/plugins/foo/node_modules` 里的 `node_modules` 同样不会被删除。
+完整名单见 `src/rules.rs` 的 `AGENT_PROTECTED_NAMES`；会话历史见 `AGENT_HISTORY_DIR_NAMES` 与
+`AGENT_HISTORY_FILE_PATTERNS`。
+
 ### 风险等级
 
 - **安全**：按规则判断为通常可重新生成的缓存，不保证目录中没有重要数据。默认可以用「全选安全项」一键选中，删除前仍需核对。
 - **谨慎**：删除后需要重新下载 / 重新构建，或者可能有程序正在使用。默认不勾选，请逐项确认。
+- **仅统计**：会话历史这类删除后无法恢复的内容。只显示占用空间，界面里灰显、不可勾选，删除校验也会拒绝。
 
 ## 安全设计
 

@@ -38,6 +38,8 @@ pub enum Category {
     Browser,
     Docker,
     Ai,
+    AiAgent,
+    Installer,
     AppCache,
     Temp,
     Logs,
@@ -46,7 +48,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 18] = [
+    pub const ALL: [Category; 20] = [
         Category::Rust,
         Category::Node,
         Category::Python,
@@ -60,6 +62,8 @@ impl Category {
         Category::Browser,
         Category::Docker,
         Category::Ai,
+        Category::AiAgent,
+        Category::Installer,
         Category::AppCache,
         Category::Temp,
         Category::Logs,
@@ -82,6 +86,8 @@ impl Category {
             Category::Browser => "浏览器自动化",
             Category::Docker => "Docker",
             Category::Ai => "AI / 模型",
+            Category::AiAgent => "AI 编程助手",
+            Category::Installer => "安装包",
             Category::AppCache => "应用缓存",
             Category::Temp => "临时文件",
             Category::Logs => "日志",
@@ -97,6 +103,8 @@ pub enum Risk {
     Safe,
     /// 需要重新下载 / 构建，或可能有程序正在使用。
     Caution,
+    /// 只统计体积，不提供清理：会话历史这类删除后无法恢复的内容。
+    Review,
 }
 
 impl Risk {
@@ -104,6 +112,7 @@ impl Risk {
         match self {
             Risk::Safe => "安全",
             Risk::Caution => "谨慎",
+            Risk::Review => "仅统计",
         }
     }
 
@@ -111,7 +120,13 @@ impl Risk {
         match self {
             Risk::Safe => "缓存文件，删除后会自动重新生成",
             Risk::Caution => "删除后需要重新下载 / 构建，或可能有程序正在使用",
+            Risk::Review => "会话历史等删除后无法恢复的内容：只统计体积，不提供清理",
         }
+    }
+
+    /// 是否可以被勾选与删除。只有「仅统计」不行。
+    pub fn selectable(self) -> bool {
+        !matches!(self, Risk::Review)
     }
 }
 
@@ -502,6 +517,125 @@ pub const FILE_RULES: &[(&str, Rule)] = &[
         ".flutter-plugins-dependencies",
         rule(Category::Mobile, Risk::Safe, "Flutter 生成文件"),
     ),
+    (
+        ".aider.tags.cache.v*",
+        rule(Category::AiAgent, Risk::Safe, "Aider 仓库映射缓存"),
+    ),
+];
+
+/// 安装包 / 镜像文件：下载来装过一次就基本不会再用，但属于用户数据，
+/// 所以一律标为「谨慎」、默认不勾选，删除前必须自己确认。
+///
+/// 刻意不收录的扩展名：
+///
+/// * `.exe`：太宽，会误伤项目里编译出来的普通二进制；只按名字匹配明显的安装器
+///   （见 [`INSTALLER_NAME_RULES`]）。
+/// * `.snap`：与 Jest 快照文件撞名。
+/// * `.xpi` / `.crx`：浏览器 profile 里的是**已安装**的扩展，删掉会破坏浏览器。
+pub const INSTALLER_FILE_RULES: &[(&str, Rule)] = &[
+    // macOS
+    (
+        "*.dmg",
+        rule(Category::Installer, Risk::Caution, "macOS 磁盘映像"),
+    ),
+    (
+        "*.pkg",
+        rule(Category::Installer, Risk::Caution, "macOS 安装包"),
+    ),
+    (
+        "*.mpkg",
+        rule(Category::Installer, Risk::Caution, "macOS 安装包"),
+    ),
+    (
+        "*.xip",
+        rule(Category::Installer, Risk::Caution, "macOS 签名压缩包"),
+    ),
+    (
+        "*.ipsw",
+        rule(Category::Installer, Risk::Caution, "iOS / iPadOS 固件"),
+    ),
+    // Windows
+    (
+        "*.msi",
+        rule(Category::Installer, Risk::Caution, "Windows 安装包"),
+    ),
+    (
+        "*.msix",
+        rule(Category::Installer, Risk::Caution, "Windows 安装包"),
+    ),
+    (
+        "*.appx",
+        rule(Category::Installer, Risk::Caution, "Windows 应用包"),
+    ),
+    (
+        "*.appxbundle",
+        rule(Category::Installer, Risk::Caution, "Windows 应用包"),
+    ),
+    // Linux
+    (
+        "*.deb",
+        rule(Category::Installer, Risk::Caution, "Debian 安装包"),
+    ),
+    (
+        "*.rpm",
+        rule(Category::Installer, Risk::Caution, "RPM 安装包"),
+    ),
+    (
+        "*.AppImage",
+        rule(Category::Installer, Risk::Caution, "AppImage 应用"),
+    ),
+    (
+        "*.pkg.tar.zst",
+        rule(Category::Installer, Risk::Caution, "Arch Linux 安装包"),
+    ),
+    // 移动端
+    (
+        "*.apk",
+        rule(Category::Installer, Risk::Caution, "Android 安装包"),
+    ),
+    (
+        "*.aab",
+        rule(Category::Installer, Risk::Caution, "Android 应用包"),
+    ),
+    (
+        "*.xapk",
+        rule(Category::Installer, Risk::Caution, "Android 安装包"),
+    ),
+    (
+        "*.ipa",
+        rule(Category::Installer, Risk::Caution, "iOS 应用包"),
+    ),
+    // 语言与扩展包
+    (
+        "*.whl",
+        rule(Category::Installer, Risk::Caution, "Python wheel 包"),
+    ),
+    (
+        "*.nupkg",
+        rule(Category::Installer, Risk::Caution, "NuGet 包"),
+    ),
+    (
+        "*.vsix",
+        rule(Category::Installer, Risk::Caution, "VS Code 扩展包"),
+    ),
+    // 镜像
+    (
+        "*.iso",
+        rule(Category::Installer, Risk::Caution, "光盘镜像"),
+    ),
+];
+
+/// 名字里带 setup / install 的 Windows 可执行文件：只收明显的安装器，
+/// 避免把项目里编译出来的普通 `.exe` 也列进来。
+pub const INSTALLER_NAME_RULES: &[(&str, Rule)] = &[
+    (
+        "*setup*.exe",
+        rule(Category::Installer, Risk::Caution, "Windows 安装程序"),
+    ),
+    (
+        "*install*.exe",
+        rule(Category::Installer, Risk::Caution, "Windows 安装程序"),
+    ),
 ];
 
 pub const APP_CACHE_RULE: Rule = rule(
@@ -777,6 +911,158 @@ const KNOWN_COMMON: &[Known] = &[
         Risk::Caution,
         "Ollama 模型（需重新下载）",
     ),
+    // AI 编程助手：只列可重新生成的缓存、日志与旧版本。
+    // 凭据、配置、记忆、扩展与会话历史由 AGENT_PROTECTED_NAMES 挡住，不在这里出现。
+    k(
+        "~/.npm/_npx",
+        Category::AiAgent,
+        Risk::Safe,
+        "MCP server 缓存（npx 启动的包，可重新下载）",
+    ),
+    k(
+        "~/.local/share/uv/tools",
+        Category::AiAgent,
+        Risk::Caution,
+        "uv tool 安装的 CLI（需重新安装）",
+    ),
+    k(
+        "~/.cache/codex-runtimes",
+        Category::AiAgent,
+        Risk::Caution,
+        "Codex 运行时（需重新下载）",
+    ),
+    k(
+        "~/.cache/chrome-devtools-mcp",
+        Category::AiAgent,
+        Risk::Safe,
+        "MCP 浏览器实例缓存",
+    ),
+    k(
+        "~/.local/share/claude/versions",
+        Category::AiAgent,
+        Risk::Caution,
+        "Claude Code 已下载的版本（保留最新即可）",
+    ),
+    k(
+        "~/.claude/cache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 缓存",
+    ),
+    k(
+        "~/.claude/telemetry",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 遥测数据",
+    ),
+    k(
+        "~/.claude/shell-snapshots",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code shell 快照",
+    ),
+    k(
+        "~/.claude/session-env",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 会话环境快照",
+    ),
+    k(
+        "~/.claude/todos",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 旧待办",
+    ),
+    k(
+        "~/.claude/statsig",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 旧统计",
+    ),
+    k(
+        "~/.claude/logs",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 日志",
+    ),
+    k(
+        "~/.claude/image-cache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code 图片缓存",
+    ),
+    k(
+        "~/.codex/tmp",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 临时文件",
+    ),
+    k(
+        "~/.codex/shell_snapshots",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex shell 快照",
+    ),
+    k(
+        "~/.codex/packages",
+        Category::AiAgent,
+        Risk::Caution,
+        "Codex CLI 包（需重新下载）",
+    ),
+    k(
+        "~/.codex/computer-use",
+        Category::AiAgent,
+        Risk::Caution,
+        "Codex computer-use 运行时（需重新下载）",
+    ),
+    k(
+        "~/.cache/opencode",
+        Category::AiAgent,
+        Risk::Safe,
+        "OpenCode 包缓存",
+    ),
+    k(
+        "~/.local/share/opencode/log",
+        Category::AiAgent,
+        Risk::Safe,
+        "OpenCode 日志",
+    ),
+    k(
+        "~/.local/share/opencode/bin",
+        Category::AiAgent,
+        Risk::Caution,
+        "OpenCode 自更新二进制（需重新安装）",
+    ),
+    k(
+        "~/.copilot/logs",
+        Category::AiAgent,
+        Risk::Safe,
+        "Copilot CLI 日志",
+    ),
+    k(
+        "~/.gemini/tmp",
+        Category::AiAgent,
+        Risk::Safe,
+        "Gemini CLI 临时文件",
+    ),
+    k(
+        "~/.gemini/antigravity-browser-profile",
+        Category::AiAgent,
+        Risk::Caution,
+        "Antigravity 浏览器 profile（含登录状态）",
+    ),
+    k(
+        "~/.kimi/logs",
+        Category::AiAgent,
+        Risk::Safe,
+        "Kimi CLI 日志",
+    ),
+    k(
+        "~/.t3/userdata/logs",
+        Category::AiAgent,
+        Risk::Safe,
+        "T3 Code 日志",
+    ),
     // 其他
     k(
         "$CACHE/Homebrew",
@@ -891,6 +1177,124 @@ const KNOWN_PLATFORM: &[Known] = &[
         Risk::Safe,
         "iOS 模拟器缓存（需 root 权限）",
     ),
+    // AI 编程助手桌面版：只取纯缓存与日志目录。
+    // 这些路径位于 `~/Library/Application Support` 与 `~/Library/Caches` 之下，
+    // 已知的具体路径会作为根目录单独扫描，不受整块排除的影响。
+    k(
+        "$CACHE/com.openai.codex/org.sparkle-project.Sparkle",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 自动更新下载包",
+    ),
+    k(
+        "$CACHE/Codex/Default",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 桌面版 web 缓存",
+    ),
+    k(
+        "$CACHE/Codex/codex-browser-app",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 浏览器缓存",
+    ),
+    k(
+        "$CACHE/claude-cli-nodejs",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude Code CLI 缓存",
+    ),
+    k(
+        "~/Library/Application Support/Codex/Crashpad",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 崩溃报告",
+    ),
+    k(
+        "~/Library/Application Support/Codex/component_crx_cache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 组件缓存",
+    ),
+    k(
+        "~/Library/Application Support/Codex/GraphiteDawnCache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex GPU 着色器缓存",
+    ),
+    k(
+        "~/Library/Application Support/Codex/Cache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Codex 桌面版缓存",
+    ),
+    k(
+        "~/Library/Application Support/Claude/Cache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude 桌面版缓存",
+    ),
+    k(
+        "~/Library/Application Support/Claude/Code Cache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude 桌面版代码缓存",
+    ),
+    k(
+        "~/Library/Application Support/Claude/GPUCache",
+        Category::AiAgent,
+        Risk::Safe,
+        "Claude 桌面版 GPU 缓存",
+    ),
+    // 编辑器 / 助手共用的纯缓存目录
+    k(
+        "$CONFIG/Code/Cache",
+        Category::Ide,
+        Risk::Safe,
+        "VS Code 缓存",
+    ),
+    k(
+        "$CONFIG/Code/Service Worker",
+        Category::Ide,
+        Risk::Safe,
+        "VS Code Service Worker 缓存",
+    ),
+    k(
+        "$CONFIG/Code/Crashpad",
+        Category::Ide,
+        Risk::Safe,
+        "VS Code 崩溃报告",
+    ),
+    k(
+        "$CONFIG/Code/logs",
+        Category::Ide,
+        Risk::Safe,
+        "VS Code 日志",
+    ),
+    k(
+        "$CONFIG/Cursor/Cache",
+        Category::Ide,
+        Risk::Safe,
+        "Cursor 缓存",
+    ),
+    k(
+        "$CONFIG/Cursor/Service Worker",
+        Category::Ide,
+        Risk::Safe,
+        "Cursor Service Worker 缓存",
+    ),
+    k(
+        "$CONFIG/Cursor/Crashpad",
+        Category::Ide,
+        Risk::Safe,
+        "Cursor 崩溃报告",
+    ),
+    k(
+        "$CONFIG/Cursor/logs",
+        Category::Ide,
+        Risk::Safe,
+        "Cursor 日志",
+    ),
 ];
 
 #[cfg(target_os = "linux")]
@@ -990,6 +1394,9 @@ const TEMP_ROOT_TEMPLATES: &[&str] = &[];
 /// 这些地方既没有我们要找的缓存，又可能含有同名目录（例如 IDE 扩展里的 `node_modules`），
 /// 误删会破坏软件本身。
 const EXCLUDED_COMMON: &[&str] = &[
+    // 安装器缓存：卸载 / 修复时还要用，删掉会破坏已安装的软件
+    "$LOCALDATA/Package Cache",
+    "$LOCALDATA/Microsoft/Windows/Installer",
     // 版本管理器与全局包目录
     "~/.nvm",
     "~/.fnm",
@@ -1041,6 +1448,8 @@ const EXCLUDED_PLATFORM: &[&str] = &[
     "~/Library/Application Support",
     "~/Library/Developer/Xcode",
     "~/Library/Developer/CoreSimulator",
+    // Xcode 调试用的设备支持镜像（删掉要重新下载几个 GB）
+    "~/Library/Developer/DeveloperDiskImages",
     "/System",
     "/usr",
     "/bin",
@@ -1056,6 +1465,10 @@ const EXCLUDED_PLATFORM: &[&str] = &[
     "/Library/Developer/CoreSimulator/Volumes",
     "/Library/Application Support",
     "/Library/Containers",
+    // 安装收据与安装器临时目录（不是安装包本身）
+    "/Library/Receipts",
+    "/Library/Installer",
+    "/private/var/db/receipts",
 ];
 
 #[cfg(target_os = "linux")]
@@ -1081,7 +1494,7 @@ const EXCLUDED_PLATFORM: &[&str] = &[
 ];
 
 #[cfg(target_os = "windows")]
-const EXCLUDED_PLATFORM: &[&str] = &["$CONFIG", "$LOCALDATA/Packages"];
+const EXCLUDED_PLATFORM: &[&str] = &["$CONFIG", "$LOCALDATA/Packages", "C:/Windows/Installer"];
 
 /// Windows 上每个盘符下都要排除的目录名。
 #[cfg(target_os = "windows")]
@@ -1113,24 +1526,168 @@ const EXCLUDED_NAMES: &[&str] = &[
 /// 任何层级都不进入的目录名后缀（应用包）。
 const EXCLUDED_SUFFIXES: &[&str] = &[".app", ".framework", ".bundle", ".xcframework", ".dSYM"];
 
+/// AI 编程助手的「家目录」。
+///
+/// 这些目录里同时放着凭据、配置、记忆、扩展和会话历史，不能整目录处理，
+/// 只能按名字逐个挡住（见 [`AGENT_PROTECTED_NAMES`]）。
+const AGENT_HOMES: &[&str] = &[
+    "~/.claude",
+    "~/.codex",
+    "~/.gemini",
+    "~/.cursor",
+    "~/.kimi",
+    "~/.copilot",
+    "~/.opencode",
+    "~/.config/opencode",
+    "~/.local/share/opencode",
+    "~/.cache/opencode",
+    "~/.local/share/claude",
+    "~/.t3",
+    "~/.aider",
+    "~/.goose",
+    "~/.config/goose",
+    "~/.grok",
+    "~/.qoder",
+    "~/.codebuddy",
+    "~/.factory",
+    "~/.amp",
+    "~/.windsurf",
+    "~/.kiro",
+    "~/.antigravity",
+    "~/.trae",
+    "~/.continue",
+    "~/.augment",
+];
+
+/// 在 [`AGENT_HOMES`] 之下永远不清理的名字（任意层级命中即整条路径作废）。
+///
+/// 分三类：凭据、配置与指令、记忆 / 扩展 / 技能。
+/// 会话历史不在这里：它要显示体积，只是不能删，见 [`AGENT_HISTORY_DIR_NAMES`]
+/// 与 [`AGENT_HISTORY_FILE_PATTERNS`]。
+const AGENT_PROTECTED_NAMES: &[&str] = &[
+    // 凭据
+    "auth.json",
+    ".credentials.json",
+    "oauth_creds.json",
+    "credentials",
+    "secrets",
+    "clerk-tokens.json",
+    "mcp-auth.json",
+    "account.json",
+    "id_ed25519",
+    "token",
+    "stored_tokens",
+    "device_id",
+    // 配置与指令
+    "config",
+    "config.json",
+    "config.toml",
+    "settings.json",
+    "mcp.json",
+    "mcp-config.json",
+    "permissions-config.json",
+    "claude_desktop_config.json",
+    "copilot-instructions.md",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    "hooks.json",
+    "rules",
+    "providers",
+    // 记忆、扩展与技能
+    "memory",
+    "memories",
+    "agent-memory",
+    "plugins",
+    "skills",
+    "skills-cursor",
+    "superpowers",
+    "extensions",
+];
+
+/// 在 [`AGENT_HOMES`] 之下属于「会话历史」的目录名。
+///
+/// 这些目录会被列出来统计体积，但风险等级是 [`Risk::Review`]：界面里灰显、
+/// 不可勾选，删除校验也会拒绝。命中后不再深入遍历，里面即使有
+/// `node_modules` 之类的目录也不会被当成候选。
+const AGENT_HISTORY_DIR_NAMES: &[&str] = &[
+    "projects",
+    "file-history",
+    "history",
+    "user-history",
+    "sessions",
+    "archived_sessions",
+    "chats",
+    "snapshot",
+    "storage",
+    "session-state",
+    "visualizations",
+    "plans",
+    "backups",
+    "workspaceStorage",
+];
+
+/// 在 [`AGENT_HOMES`] 之下属于「会话历史」的文件名模式。
+const AGENT_HISTORY_FILE_PATTERNS: &[&str] = &[
+    "opencode.db",
+    "opencode.db-wal",
+    "opencode.db-shm",
+    "thread_history_*.sqlite",
+    "thread_history_*.sqlite-wal",
+    "history.jsonl",
+    "state.vscdb",
+    "state.vscdb-wal",
+];
+
+/// 会话历史统一使用的规则：只统计，不提供清理。
+pub const HISTORY_RULE: Rule = rule(
+    Category::AiAgent,
+    Risk::Review,
+    "会话历史（仅统计体积，删除后无法恢复）",
+);
+
 // ---------------------------------------------------------------------------
 // 匹配
 // ---------------------------------------------------------------------------
 
-/// 模式匹配：`*` 开头按后缀，`*` 结尾按前缀，其余精确匹配。
-/// Windows 上文件名不区分大小写。
+/// 通配匹配：`*` 匹配任意长度的任意字符（可以出现在开头、中间或结尾），
+/// 其余按字面量比较。区分大小写。
+fn glob_match(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == name;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let first = parts[0];
+    let last = parts[parts.len() - 1];
+    // 首段必须匹配开头，末段必须匹配结尾，且两段不能重叠
+    if !name.starts_with(first) || !name.ends_with(last) || name.len() < first.len() + last.len() {
+        return false;
+    }
+    // 中间各段按顺序出现即可
+    let mut pos = first.len();
+    let end = name.len() - last.len();
+    for segment in &parts[1..parts.len() - 1] {
+        match name[pos..end].find(segment) {
+            Some(offset) => pos += offset + segment.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// 模式匹配。Windows 上文件名不区分大小写。
 fn pattern_matches(pattern: &str, name: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        return name.ends_with(suffix);
-    }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return name.starts_with(prefix);
-    }
     if cfg!(windows) {
-        name.eq_ignore_ascii_case(pattern)
+        pattern_matches_ci(pattern, name)
     } else {
-        name == pattern
+        glob_match(pattern, name)
     }
+}
+
+/// 不区分大小写的模式匹配。安装包的名字大小写很随意（`Setup.exe`、`*.MSI`、
+/// `*.AppImage`），所以安装包规则一律用它。
+fn pattern_matches_ci(pattern: &str, name: &str) -> bool {
+    glob_match(&pattern.to_lowercase(), &name.to_lowercase())
 }
 
 fn has_marker(dir: &Path, markers: &[&str]) -> bool {
@@ -1163,10 +1720,79 @@ pub fn match_dir(parent: &Path, name: &str, path: &Path) -> Option<Rule> {
 }
 
 pub fn match_file(name: &str) -> Option<Rule> {
+    // 缓存类规则区分大小写（Windows 上除外），安装包规则一律不区分
     FILE_RULES
         .iter()
         .find(|(pattern, _)| pattern_matches(pattern, name))
         .map(|(_, rule)| *rule)
+        .or_else(|| {
+            INSTALLER_FILE_RULES
+                .iter()
+                .chain(INSTALLER_NAME_RULES.iter())
+                .find(|(pattern, _)| pattern_matches_ci(pattern, name))
+                .map(|(_, rule)| *rule)
+        })
+}
+
+/// 路径是否位于 `roots` 中某个目录之下（不含该目录自身）。
+fn is_under(roots: &[PathBuf], path: &Path) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let key = path_key(path);
+        roots.iter().any(|p| {
+            let root = path_key(p);
+            key.len() > root.len()
+                && key.starts_with(&root)
+                && key.as_bytes().get(root.len()) == Some(&(std::path::MAIN_SEPARATOR as u8))
+        })
+    } else {
+        roots
+            .iter()
+            .any(|p| path != p.as_path() && path.starts_with(p))
+    }
+}
+
+/// 路径是否落在 AI 编程助手的保护范围内（见 [`AGENT_PROTECTED_NAMES`]）。
+///
+/// 只要家目录之下的任意一层命中保护名单，整条路径都作废：
+/// `~/.claude/plugins/foo/node_modules` 里的 `node_modules` 同样不会被动。
+fn is_agent_protected(agent_roots: &[PathBuf], path: &Path) -> bool {
+    agent_roots.iter().any(|root| {
+        if !is_under(std::slice::from_ref(root), path) {
+            return false;
+        }
+        // 只看家目录之下的层级，避免把 `~/.local`、`~/.config` 之类的祖先算进来
+        path.components().skip(root.components().count()).any(|c| {
+            c.as_os_str().to_str().is_some_and(|name| {
+                AGENT_PROTECTED_NAMES
+                    .iter()
+                    .any(|p| pattern_matches(p, name))
+            })
+        })
+    })
+}
+
+/// 家目录之下的最后一层名字是否命中 `names`。
+fn agent_leaf_matches(agent_roots: &[PathBuf], path: &Path, names: &[&str]) -> bool {
+    agent_roots.iter().any(|root| {
+        if !is_under(std::slice::from_ref(root), path) {
+            return false;
+        }
+        path.components()
+            .skip(root.components().count())
+            .last()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|name| names.iter().any(|p| pattern_matches(p, name)))
+    })
+}
+
+/// 路径是否是 AI 编程助手的会话历史目录（只统计，不清理）。
+fn is_agent_history_dir(agent_roots: &[PathBuf], path: &Path) -> bool {
+    agent_leaf_matches(agent_roots, path, AGENT_HISTORY_DIR_NAMES)
+}
+
+/// 路径是否是 AI 编程助手的会话历史文件（只统计，不清理）。
+fn is_agent_history_file(agent_roots: &[PathBuf], path: &Path) -> bool {
+    agent_leaf_matches(agent_roots, path, AGENT_HISTORY_FILE_PATTERNS)
 }
 
 pub fn is_excluded_name(name: &str) -> bool {
@@ -1260,6 +1886,8 @@ pub struct RuleSet {
     pub cache_roots: Vec<PathBuf>,
     pub temp_roots: Vec<PathBuf>,
     pub excluded: Vec<PathBuf>,
+    /// AI 编程助手的家目录（见 [`AGENT_HOMES`]）。
+    agent_roots: Vec<PathBuf>,
     special: HashMap<FileId, DirKind>,
 }
 
@@ -1367,6 +1995,9 @@ impl RuleSet {
         excluded: Vec<PathBuf>,
     ) -> RuleSet {
         let mut known = known;
+        // 受保护的路径（AI 编程助手的凭据、配置、会话历史）永远不作为已知缓存
+        let agent_roots: Vec<PathBuf> = AGENT_HOMES.iter().filter_map(|t| expand(t)).collect();
+        known.retain(|(path, _)| !is_agent_protected(&agent_roots, path));
         known.sort_by_key(|(path, _)| path.components().count());
         let mut filtered: Vec<(PathBuf, Rule)> = Vec::new();
         for (path, rule) in known {
@@ -1412,6 +2043,7 @@ impl RuleSet {
             cache_roots,
             temp_roots,
             excluded,
+            agent_roots: AGENT_HOMES.iter().filter_map(|t| expand(t)).collect(),
             special,
         }
     }
@@ -1458,6 +2090,26 @@ impl RuleSet {
         }
     }
 
+    /// 这条路径是否受 AI 编程助手的保护：凭据、配置、记忆、扩展
+    /// 一律不清理。命中的路径既不会成为候选，也不会被继续遍历。
+    pub fn is_protected_path(&self, path: &Path) -> bool {
+        is_agent_protected(&self.agent_roots, path)
+    }
+
+    /// 这条路径是否是「仅统计」的会话历史（不需要读取元数据）。
+    ///
+    /// 命中后仍然会被列出来，但风险等级是 [`Risk::Review`]：界面灰显、不可勾选，
+    /// 删除校验也会拒绝。
+    pub fn history_rule(&self, path: &Path) -> Option<Rule> {
+        if is_agent_history_dir(&self.agent_roots, path)
+            || is_agent_history_file(&self.agent_roots, path)
+        {
+            Some(HISTORY_RULE)
+        } else {
+            None
+        }
+    }
+
     /// 判断一个目录是否可清理。
     pub fn classify_dir(
         &self,
@@ -1467,6 +2119,12 @@ impl RuleSet {
         path: &Path,
         meta: &fs::Metadata,
     ) -> Option<Rule> {
+        if self.is_protected_path(path) {
+            return None;
+        }
+        if let Some(rule) = self.history_rule(path) {
+            return Some(rule);
+        }
         if let Some(rule) = self.known_rule(path) {
             return Some(rule);
         }
@@ -1480,6 +2138,12 @@ impl RuleSet {
 
     /// 判断扫描根目录自身是否可清理。缓存根、临时根本身永远不是候选。
     pub fn classify_root(&self, path: &Path, meta: &fs::Metadata) -> Option<Rule> {
+        if self.is_protected_path(path) {
+            return None;
+        }
+        if let Some(rule) = self.history_rule(path) {
+            return Some(rule);
+        }
         if let Some(rule) = self.known_rule(path) {
             return Some(rule);
         }
@@ -1489,8 +2153,20 @@ impl RuleSet {
         match_dir(path.parent()?, path.file_name()?.to_str()?, path)
     }
 
-    /// 判断一个文件是否可清理。
-    pub fn classify_file(&self, kind: DirKind, name: &str, meta: &fs::Metadata) -> Option<Rule> {
+    /// 判断一个文件是否可清理。`path` 用于 AI 编程助手目录的保护判定。
+    pub fn classify_file(
+        &self,
+        kind: DirKind,
+        name: &str,
+        meta: &fs::Metadata,
+        path: &Path,
+    ) -> Option<Rule> {
+        if self.is_protected_path(path) {
+            return None;
+        }
+        if let Some(rule) = self.history_rule(path) {
+            return Some(rule);
+        }
         match kind {
             DirKind::TempRoot if is_old_enough(meta) => Some(TEMP_RULE),
             DirKind::TempRoot => None,
@@ -1504,6 +2180,12 @@ impl RuleSet {
         if meta.file_type().is_symlink() {
             return None;
         }
+        if self.is_protected_path(path) {
+            return None;
+        }
+        if let Some(rule) = self.history_rule(path) {
+            return Some(rule);
+        }
         if let Some(rule) = self.known_rule(path) {
             return Some(rule);
         }
@@ -1514,7 +2196,7 @@ impl RuleSet {
         if meta.is_dir() {
             self.classify_dir(kind, parent, name, path, &meta)
         } else {
-            self.classify_file(kind, name, &meta)
+            self.classify_file(kind, name, &meta, path)
         }
     }
 }
@@ -1531,6 +2213,48 @@ mod tests {
         assert!(!pattern_matches("*.egg-info", "egg-info"));
         assert!(pattern_matches("cmake-build-*", "cmake-build-debug"));
         assert!(!pattern_matches("cmake-build-*", "build"));
+        // `*` 出现在中间
+        assert!(pattern_matches_ci(
+            "*setup*.exe",
+            "kwaixiaodian-Setup-0.2.16.exe"
+        ));
+        assert!(pattern_matches_ci("*setup*.exe", "setup.exe"));
+        assert!(!pattern_matches_ci("*setup*.exe", "vswhere.exe"));
+        assert!(!pattern_matches_ci("*setup*.exe", "setup.dmg"));
+        assert!(!pattern_matches("a*a", "a"));
+        // 安装包规则不区分大小写；缓存规则在非 Windows 上区分
+        assert!(!pattern_matches(
+            "*setup*.exe",
+            "kwaixiaodian-Setup-0.2.16.exe"
+        ));
+    }
+
+    #[test]
+    fn matches_installer_rules() {
+        let installer = |name: &str| {
+            match_file(name)
+                .map(|rule| rule.category)
+                .unwrap_or(Category::Other)
+        };
+        assert_eq!(installer("app-1.2.3.dmg"), Category::Installer);
+        assert_eq!(installer("App-1.2.3.MSI"), Category::Installer);
+        assert_eq!(
+            installer("foo-1.2.3-1-x86_64.pkg.tar.zst"),
+            Category::Installer
+        );
+        assert_eq!(installer("VisualStudioSetup.exe"), Category::Installer);
+        assert_eq!(installer("foo-installer.exe"), Category::Installer);
+        assert_eq!(installer("MyApp.AppImage"), Category::Installer);
+        // 刻意不收的：Jest 快照、已安装的浏览器扩展、普通可执行文件
+        assert_ne!(installer("formatting.test.js.snap"), Category::Installer);
+        assert_ne!(
+            installer("quicklaunch@mozilla.com.xpi"),
+            Category::Installer
+        );
+        assert_ne!(installer("vswhere.exe"), Category::Installer);
+        assert_ne!(installer("ding.exe"), Category::Installer);
+        // 安装包一律是「谨慎」，不会被「全选安全项」选中
+        assert_eq!(match_file("app.dmg").unwrap().risk, Risk::Caution);
     }
 
     #[test]
@@ -1545,6 +2269,104 @@ mod tests {
         assert!(is_excluded_name(".git"));
         assert!(is_excluded_name("Visual Studio Code.app"));
         assert!(!is_excluded_name("git"));
+    }
+
+    #[test]
+    fn agent_protection() {
+        let roots = vec![
+            PathBuf::from("/home/u/.claude"),
+            PathBuf::from("/home/u/.codex"),
+            PathBuf::from("/home/u/.local/share/opencode"),
+        ];
+        // 凭据、配置、记忆、扩展：整条路径都作废
+        assert!(is_agent_protected(
+            &roots,
+            Path::new("/home/u/.codex/auth.json")
+        ));
+        assert!(is_agent_protected(
+            &roots,
+            Path::new("/home/u/.codex/config.toml")
+        ));
+        assert!(is_agent_protected(
+            &roots,
+            Path::new("/home/u/.claude/memory")
+        ));
+        assert!(is_agent_protected(
+            &roots,
+            Path::new("/home/u/.claude/plugins/foo/node_modules")
+        ));
+        assert!(is_agent_protected(
+            &roots,
+            Path::new("/home/u/.local/share/opencode/auth.json")
+        ));
+        // 缓存、日志、旧版本与会话历史不在保护名单里（历史是「仅统计」）
+        assert!(!is_agent_protected(
+            &roots,
+            Path::new("/home/u/.codex/sessions")
+        ));
+        assert!(!is_agent_protected(
+            &roots,
+            Path::new("/home/u/.claude/cache")
+        ));
+        assert!(!is_agent_protected(&roots, Path::new("/home/u/.codex/tmp")));
+        assert!(!is_agent_protected(
+            &roots,
+            Path::new("/home/u/.local/share/opencode/log")
+        ));
+        // 家目录本身与无关路径不受影响
+        assert!(!is_agent_protected(&roots, Path::new("/home/u/.claude")));
+        assert!(!is_agent_protected(
+            &roots,
+            Path::new("/home/u/project/node_modules")
+        ));
+    }
+
+    #[test]
+    fn protected_paths_are_never_candidates() {
+        let rules = RuleSet::detect();
+        let home = fsutil::home_dir().expect("测试环境应有主目录");
+        for name in ["plugins", "skills", "memory", "extensions"] {
+            let path = home.join(".claude").join(name);
+            assert!(rules.is_protected_path(&path), "{path:?} 应当受保护");
+            assert!(rules.reclassify(&path).is_none(), "{path:?} 不应通过复核");
+        }
+    }
+
+    #[test]
+    fn agent_history_is_listed_but_not_selectable() {
+        let roots = vec![
+            PathBuf::from("/home/u/.claude"),
+            PathBuf::from("/home/u/.codex"),
+            PathBuf::from("/home/u/.local/share/opencode"),
+        ];
+        // 会话历史：会被识别出来，但等级是「仅统计」
+        for path in [
+            "/home/u/.claude/projects",
+            "/home/u/.claude/file-history",
+            "/home/u/.codex/sessions",
+            "/home/u/.codex/thread_history_1.sqlite",
+            "/home/u/.local/share/opencode/opencode.db",
+            "/home/u/.local/share/opencode/snapshot",
+        ] {
+            let path = Path::new(path);
+            assert!(is_agent_history_dir(&roots, path) || is_agent_history_file(&roots, path));
+        }
+        // 缓存、日志、旧版本不是历史
+        assert!(!is_agent_history_dir(
+            &roots,
+            Path::new("/home/u/.codex/tmp")
+        ));
+        assert!(!is_agent_history_file(
+            &roots,
+            Path::new("/home/u/.codex/logs_2.sqlite")
+        ));
+
+        // 「仅统计」不可勾选、不可删除
+        assert!(!Risk::Review.selectable());
+        assert!(Risk::Safe.selectable());
+        assert!(Risk::Caution.selectable());
+        assert_eq!(HISTORY_RULE.risk, Risk::Review);
+        assert_eq!(HISTORY_RULE.category, Category::AiAgent);
     }
 
     #[test]

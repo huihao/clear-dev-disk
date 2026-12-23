@@ -611,3 +611,126 @@ fn rules_detect_special_parents() {
         .is_none());
     assert!(rules.reclassify(&root.join("cache")).is_none());
 }
+
+#[test]
+fn review_only_items_are_listed_but_never_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root.join("agent/sessions/2026/rollout.jsonl"), "history");
+    write(root.join("agent/tmp/scratch.bin"), "scratch");
+
+    let history_rule = Rule {
+        category: Category::AiAgent,
+        risk: Risk::Review,
+        desc: "会话历史（仅统计体积，删除后无法恢复）",
+    };
+    let scratch_rule = Rule {
+        category: Category::AiAgent,
+        risk: Risk::Safe,
+        desc: "测试用缓存",
+    };
+    let rules = RuleSet::new(
+        vec![
+            (root.join("agent/sessions"), history_rule),
+            (root.join("agent/tmp"), scratch_rule),
+        ],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let candidates = scan(root, &rules);
+    // 「仅统计」条目会被列出来
+    let history = find(&candidates, &root.join("agent/sessions"));
+    assert_eq!(history.rule.risk, Risk::Review);
+    assert!(!history.rule.risk.selectable());
+    // 历史目录内部不再冒出子候选
+    assert!(!paths(&candidates).contains(&root.join("agent/sessions/2026")));
+
+    // 即使被强行塞进删除列表，校验也会拒绝
+    let report = delete(&rules, &[root.join("agent/sessions")], &candidates);
+    assert_eq!(report.deleted(), 0);
+    let failure = report.failures().next().expect("应当有一条失败记录");
+    assert!(
+        failure.result.as_ref().unwrap_err().contains("仅统计"),
+        "实际错误：{:?}",
+        failure.result
+    );
+    assert!(root.join("agent/sessions/2026/rollout.jsonl").exists());
+
+    // 同一目录树里的普通缓存照常可删
+    let report = delete(&rules, &[root.join("agent/tmp")], &candidates);
+    assert_eq!(
+        report.deleted(),
+        1,
+        "失败：{:?}",
+        report.failures().collect::<Vec<_>>()
+    );
+    assert!(!root.join("agent/tmp").exists());
+}
+
+#[test]
+fn nested_candidates_are_linked_to_their_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // 缓存根下的 app 是一个候选；app/inner 同时是一条已知路径，于是父子都成为候选
+    write(root.join("cache/app/inner/blob.bin"), "0123456789");
+    write(root.join("cache/app/other.bin"), "0123456789");
+    write(root.join("cache/other/blob.bin"), "0123456789");
+
+    let known_rule = Rule {
+        category: Category::AppCache,
+        risk: Risk::Safe,
+        desc: "测试用已知缓存",
+    };
+    let rules = RuleSet::new(
+        vec![(root.join("cache/app/inner"), known_rule)],
+        vec![root.join("cache")],
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let progress = ScanProgress::default();
+    let cancel = AtomicBool::new(false);
+    // include_known：让已知路径也作为根目录参与扫描
+    let result = scanner::scan_with_rules(
+        &ScanOptions::new(vec![root.to_path_buf()]),
+        &rules,
+        &progress,
+        &cancel,
+    );
+    let candidates = &result.candidates;
+    let index_of = |path: &Path| {
+        candidates
+            .iter()
+            .position(|c| c.path == path)
+            .unwrap_or_else(|| panic!("没有找到候选：{path:?}，实际：{:?}", paths(candidates)))
+    };
+
+    let app = index_of(&root.join("cache/app"));
+    let inner = index_of(&root.join("cache/app/inner"));
+    let other = index_of(&root.join("cache/other"));
+
+    // 父子关系
+    assert_eq!(result.parent_index[inner], Some(app));
+    assert_eq!(result.parent_index[app], None);
+    assert_eq!(result.parent_index[other], None);
+    assert_eq!(result.depth(app), 0);
+    assert_eq!(result.depth(inner), 1);
+    assert_eq!(result.children_index[app], vec![inner]);
+    assert_eq!(result.descendants(app), vec![inner]);
+    assert!(result.descendants(inner).is_empty());
+
+    // 合计只算父目录，不重复统计
+    let expected: u64 = candidates[app].size + candidates[other].size;
+    assert_eq!(result.total_size(), expected);
+
+    // 删除时子目录被父目录覆盖，只删一次
+    let report = delete(
+        &rules,
+        &[root.join("cache/app"), root.join("cache/app/inner")],
+        candidates,
+    );
+    assert_eq!(report.deleted(), 1);
+    assert!(!root.join("cache/app").exists());
+}
